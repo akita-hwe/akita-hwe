@@ -1,0 +1,209 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Pack the Pixel 8a boot images: boot, init_boot, vendor_boot,
+# vendor_kernel_boot and dtbo, with the AVB hash footers the unlocked
+# bootloader requires. The layout and the values come from device.conf.
+#
+#   tools/build-images [--kernel-out DIR] [--out DIR] [--toolchain DIR]
+#                      [--dtc FILE] [--owner-image FILE] [--gauge-model NAME]
+#                      [--dry-run]
+#
+#   --kernel-out DIR  the kernel build (default $KERNEL_OUT, else
+#                     <repo>/out/kernel): Image, the board DTB and the
+#                     initramfs
+#   --out DIR         where the images go (default <kernel-out>/images)
+#   --toolchain DIR   the AOSP scripts from tools/fetch-boot-tools
+#                     (default $AKITA_CACHE/boot-tools)
+#   --dtc FILE        host dtc that runs here (default the kernel build's)
+#   --owner-image FILE  the owner's factory/image zip or dtbo.img: extract the
+#                     battery gauge model from it and merge it into the
+#                     board DTB for this phone (private; never shipped).
+#                     Without it the gauge uses its default model (stuck at
+#                     22.0 C) and the charger temperature guard cannot be
+#                     trusted.
+#   --gauge-model NAME  pack model node in that dtbo (default device.conf's
+#                     GAUGE_MODEL, atl-a1-1k; also cos-a1-2k, lwn-a1-4k,
+#                     default-a1-0k)
+#   --dry-run         print the commands and write nothing
+#
+# Needs lz4, cpio, python3, a host dtc and the boot tools. Nothing is sent to
+# a phone: use tools/flash-slot-b for that.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source "$HERE/tools/lib/common.sh"
+load_device "$HERE/device.conf"
+
+kout=${KERNEL_OUT:-$HERE/out/kernel}
+img=""
+toolchain=${AKITA_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/akita}/boot-tools
+dtc=""
+owner_image=""
+gauge_model=${D[GAUGE_MODEL]:-atl-a1-1k}
+dry=0
+tmp=""
+cleanup() { [ -z "$tmp" ] || rm -rf "$tmp"; }
+trap cleanup EXIT
+while [ $# -gt 0 ]; do
+  case $1 in
+    --kernel-out) kout=${2:?--kernel-out needs a directory}; shift ;;
+    --out) img=${2:?--out needs a directory}; shift ;;
+    --toolchain) toolchain=${2:?--toolchain needs a directory}; shift ;;
+    --dtc) dtc=${2:?--dtc needs a file}; shift ;;
+    --owner-image) owner_image=${2:?--owner-image needs a file}; shift ;;
+    --gauge-model) gauge_model=${2:?--gauge-model needs a name}; shift ;;
+    --dry-run) dry=1 ;;
+    -h|--help) source "$HERE/tools/lib/usage.sh"; usage_from_header "$0"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+  shift
+done
+[ -d "$kout" ] || die "no kernel build in $kout (run tools/build-kernel)"
+[ -f "$kout/include/config/kernel.release" ] || die "no $kout/include/config/kernel.release"
+if [ -n "$owner_image" ]; then
+  [ -f "$owner_image" ] || die "no owner image: $owner_image"
+  [ -r "$owner_image" ] || die "cannot read owner image: $owner_image"
+  owner_image=$(readlink -f "$owner_image")
+fi
+[[ $gauge_model =~ ^[a-z0-9-]+$ ]] || die "--gauge-model must be a model name (atl-a1-1k, cos-a1-2k, lwn-a1-4k, default-a1-0k)"
+img=${img:-$kout/images}
+img=$(readlink -f "$img" 2>/dev/null || echo "$img")
+[ "$img" != / ] || die "refusing / as an image directory"
+initrd=$kout/initramfs.cpio.lz4
+[ -f "$initrd" ] || die "no $initrd (run tools/build-initramfs)"
+boot=$kout/arch/arm64/boot
+[ -f "$boot/Image" ] || die "no $boot/Image"
+src_dtb=$boot/dts/${D[DTB]}
+[ -f "$src_dtb" ] || die "no $src_dtb"
+
+tc=$toolchain
+mkbootimg=$tc/mkbootimg/mkbootimg.py
+mkdtboimg=$tc/libufdt/utils/src/mkdtboimg.py
+avbtool=$tc/avb/avbtool.py
+avbkey=$tc/avb/test/data/testkey_rsa4096.pem
+[ -f "$mkbootimg" ] || die "no mkbootimg at $mkbootimg (run tools/fetch-boot-tools --dir $tc)"
+[ -f "$mkdtboimg" ] || die "no mkdtboimg at $mkdtboimg (run tools/fetch-boot-tools --dir $tc)"
+[ -f "$avbtool" ] || die "no avbtool at $avbtool (run tools/fetch-boot-tools --dir $tc)"
+[ -f "$avbkey" ] || die "no AVB test key at $avbkey"
+[ -n "$dtc" ] || dtc=$kout/scripts/dtc/dtc
+[ -x "$dtc" ] || dtc=$(command -v dtc || true)
+[ -n "$dtc" ] && [ -x "$dtc" ] || die "no dtc (install device-tree-compiler or pass --dtc)"
+need lz4 cpio python3
+need sha256sum
+
+run() {
+  if ((dry)); then printf '    %q ' "$@"; echo; else "$@"; fi
+}
+
+if ((!dry)); then
+  mkdir -p "$img"
+  rm -rf "${img:?}"/*
+fi
+say "Kernel: Image.lz4"
+if ((!dry)); then lz4 -l -9 -f -q "$boot/Image" "$img/Image.lz4"; fi
+
+# The board DTB. DTB_OVERLAYS, if set, is a space-separated list of files in
+# overlays/, compiled and applied in order. --owner-image adds a private
+# gauge-model overlay extracted from the owner's factory dtbo; it is kept in
+# a temp directory and only the merged DTB goes into the boot image.
+dtb=$src_dtb
+ovs=()
+if [ -n "${D[DTB_OVERLAYS]:-}" ]; then
+  if ((!dry)); then mkdir -p "$img/overlays"; fi
+  for ov in ${D[DTB_OVERLAYS]}; do
+    [[ $ov =~ ^[a-z0-9-]+$ ]] || die "DTB_OVERLAYS: bad name '$ov'"
+    src=$HERE/overlays/$ov.dtso
+    [ -f "$src" ] || die "no overlay $src"
+    run "$dtc" -q -@ -I dts -O dtb -o "$img/overlays/$ov.dtbo" "$src"
+    ovs+=("$img/overlays/$ov.dtbo")
+  done
+fi
+if [ -n "$owner_image" ]; then
+  say "Gauge model overlay: $gauge_model from $(basename -- "$owner_image") (private)"
+  if ((dry)); then
+    printf '    python3 %q --board-id %q --board-rev %q --model %q -o %q %q\n' \
+      "$HERE/tools/extract-gauge-model" "${D[DTBO_BOARD_ID]:-0x40406}" \
+      "${D[DTBO_BOARD_REV]:-0x10000}" "$gauge_model" "<tmp>/gauge-model.dtso" "$owner_image"
+    printf '    %q -q -@ -I dts -O dtb -o %q %q\n' "$dtc" "<tmp>/gauge-model.dtbo" "<tmp>/gauge-model.dtso"
+    ovs+=("<tmp>/gauge-model.dtbo")
+  else
+    tmp=$(mktemp -d)
+    python3 "$HERE/tools/extract-gauge-model" \
+      --board-id "${D[DTBO_BOARD_ID]:-0x40406}" \
+      --board-rev "${D[DTBO_BOARD_REV]:-0x10000}" \
+      --model "$gauge_model" --output "$tmp/gauge-model.dtso" "$owner_image" ||
+      die "could not extract the gauge model from $owner_image"
+    "$dtc" -q -@ -I dts -O dtb -o "$tmp/gauge-model.dtbo" "$tmp/gauge-model.dtso" ||
+      die "could not compile the gauge-model overlay"
+    ovs+=("$tmp/gauge-model.dtbo")
+  fi
+fi
+if [ ${#ovs[@]} -gt 0 ]; then
+  run "$kout/scripts/dtc/fdtoverlay" -i "$src_dtb" -o "$img/akita-overlaid.dtb" "${ovs[@]}"
+  dtb=$img/akita-overlaid.dtb
+fi
+if ((!dry)); then cp "$dtb" "$img/dtb.img"; fi
+
+say "dtbo: board overlay ${D[DTBO_SOURCE]:-}"
+dtbo_src=$HERE/overlays/${D[DTBO_SOURCE]:-}
+[ -f "$dtbo_src" ] || die "no dtbo source $dtbo_src"
+run "$dtc" -q -@ -I dts -O dtb -o "$img/akita-board.dtbo" "$dtbo_src"
+run python3 -I "$mkdtboimg" create "$img/dtbo.img" --page_size=4096 \
+  --id="${D[DTBO_BOARD_ID]:-0x0}" --rev="${D[DTBO_BOARD_REV]:-0x0}" "$img/akita-board.dtbo"
+
+say "Boot images (header v4): ${D[BOOT_IMAGES]:-boot init_boot vendor_boot vendor_kernel_boot dtbo}"
+if ((!dry)); then : | cpio -o -H newc --quiet >"$img/empty.cpio"; fi
+pagesize=${D[VENDOR_PAGESIZE]:-0x800}
+cmdline=${D[VENDOR_CMDLINE]:-}
+osversion=${D[OS_VERSION]:-17.0.0}
+ospatch=${D[OS_PATCH_LEVEL]:-2026-10}
+has() { case " ${D[BOOT_IMAGES]} " in *" $1 "*) true ;; *) false ;; esac; }
+
+if has init_boot; then
+  run python3 "$mkbootimg" --header_version 4 --kernel "$img/Image.lz4" --cmdline '' --output "$img/boot.img"
+  run python3 "$mkbootimg" --header_version 4 --ramdisk "$img/empty.cpio" \
+    --os_version "$osversion" --os_patch_level "$ospatch" --output "$img/init_boot.img"
+else
+  run python3 "$mkbootimg" --header_version 4 --kernel "$img/Image.lz4" --ramdisk "$img/empty.cpio" \
+    --cmdline '' --os_version "$osversion" --os_patch_level "$ospatch" --output "$img/boot.img"
+fi
+if has vendor_kernel_boot; then
+  run python3 "$mkbootimg" --header_version 4 --pagesize "$pagesize" --vendor_cmdline "$cmdline" \
+    --ramdisk_type 1 --ramdisk_name '' --vendor_ramdisk_fragment "$img/empty.cpio" --vendor_boot "$img/vendor_boot.img"
+  run python3 "$mkbootimg" --header_version 4 --pagesize "$pagesize" --vendor_cmdline '' \
+    --dtb "$img/dtb.img" --ramdisk_type 1 --ramdisk_name '' --vendor_ramdisk_fragment "$initrd" \
+    --vendor_boot "$img/vendor_kernel_boot.img"
+else
+  run python3 "$mkbootimg" --header_version 4 --pagesize "$pagesize" --vendor_cmdline "$cmdline" \
+    --dtb "$img/dtb.img" --ramdisk_type 1 --ramdisk_name '' --vendor_ramdisk_fragment "$initrd" \
+    --vendor_boot "$img/vendor_boot.img"
+fi
+
+# AVB hash footers, padded to the partition size. ABL accepts any key with the
+# bootloader unlocked, and refuses a chained partition with no footer at all.
+if [ -n "${D[AVB_FOOTERS]:-}" ]; then
+  for entry in ${D[AVB_FOOTERS]}; do
+    name=${entry%%:*} size=$((${entry#*:}))
+    if ((!dry)); then
+      [ -f "$img/$name.img" ] || die "AVB_FOOTERS names $name.img, which the layout did not build"
+    fi
+    salt=$(sha256sum "$img/$name.img" 2>/dev/null | cut -d' ' -f1 || true)
+    run python3 -I "$avbtool" add_hash_footer --image "$img/$name.img" --partition_name "$name" \
+      --partition_size "$size" --algorithm SHA256_RSA4096 --key "$avbkey" --salt "${salt:-0}" \
+      --rollback_index "${D[AVB_ROLLBACK_INDEX]:-0}" \
+      --prop "com.android.build.$name.os_version:${osversion%%.*}" \
+      --prop "com.android.build.$name.security_patch:${D[AVB_SECURITY_PATCH]:-}"
+  done
+fi
+
+if ((!dry)); then
+  printf '%s\n' "${D[CODENAME]}" >"$img/DEVICE"
+  cat "$kout/include/config/kernel.release" >"$img/kernel-release"
+  {
+    echo "mkbootimg.py: $(sha256sum <"$mkbootimg" | cut -d' ' -f1)"
+    echo "mkdtboimg.py: $(sha256sum <"$mkdtboimg" | cut -d' ' -f1)"
+    echo "avbtool.py: $(python3 -I "$avbtool" version), $(sha256sum <"$avbtool" | cut -d' ' -f1)"
+    echo "dtc: $("$dtc" --version 2>&1 | sed -n 1p)"
+  } >"$img/TOOLCHAIN"
+  ls -lh "$img"/*.img
+fi
+say "Images in $img"

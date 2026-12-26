@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Read this phone's androidboot.cdt_hwid from /proc/bootconfig into the modem
+# vendor-chroot props.conf (mode 600). Never prints the value.
+# AKITA_BOOTCONFIG/AKITA_MODEM_PROPS override paths for tests.
+set -eu
+bootconfig=${AKITA_BOOTCONFIG:-/proc/bootconfig}
+props=${AKITA_MODEM_PROPS:-/var/lib/akita-vendor/modem/props.conf}
+[ -r "$bootconfig" ] || { echo "no $bootconfig" >&2; exit 3; }
+v=$(sed -n 's/^androidboot\.cdt_hwid[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' "$bootconfig" | sed -n 1p) || v=
+[ -n "$v" ] || { echo "no androidboot.cdt_hwid" >&2; exit 3; }
+case $v in 0x?*) ;; *) echo "cdt_hwid is not 0x hex" >&2; exit 5 ;; esac
+case ${v#0x} in *[!0-9a-fA-F]*) echo "cdt_hwid is not hex" >&2; exit 5 ;; esac
+d=$(dirname "$props")
+mkdir -p "$d"
+umask 077
+printf 'ro.boot.cdt_hwid=%s\npersist.vendor.modem.cdt_hwid=%s\n' "$v" "$v" > "$props.tmp"
+mv -f "$props.tmp" "$props"
+chmod 600 "$props"
+echo "cdt_hwid written"

@@ -1,0 +1,263 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Distribution-neutral first boot for the Pixel 8a: reads the answers the
+# installer wrote into /etc/akita/firstboot.conf, creates the owner's
+# account, sets the host name and time zone, installs the SSH key, joins the
+# optional Wi-Fi network, and deletes the file. It knows nothing about Arch,
+# Fedora or any desktop: it asks only for the tools a systemd distribution
+# has.
+#
+#   akita-firstboot [--check]
+#
+# AKITA_FIRSTBOOT_ROOT points it at a mounted root instead of the running
+# system. It then edits files in that root and runs account commands through
+# chroot; on a foreign architecture set AKITA_FIRSTBOOT_NO_CHROOT=1 to write
+# only the files it can (the account must then be made in the target).
+set -euo pipefail
+
+ROOT=${AKITA_FIRSTBOOT_ROOT:-/}
+CONF=$ROOT/etc/akita/firstboot.conf
+STATE=$ROOT/var/lib/akita
+MARKER=$STATE/firstboot.done
+LOG_PREFIX=akita-firstboot
+
+say() { printf '%s: %s\n' "$LOG_PREFIX" "$*" >&2; }
+die() { printf '%s: %s\n' "$LOG_PREFIX" "$*" >&2; exit 1; }
+warn() { printf '%s: warning: %s\n' "$LOG_PREFIX" "$*" >&2; }
+in_target() { [ "$ROOT" = / ]; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+USERNAME_RE='^[a-z_][a-z0-9_-]{0,31}$'
+HOSTNAME_RE='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$'
+TZ_RE='^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$'
+HASH_RE='^\$6\$[A-Za-z0-9./$]{1,200}$'
+SSHKEY_RE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,3}( [ -~]*)?$'
+RESERVED='^(root|alarm|akita|bin|daemon|mail|ftp|http|nobody|dbus|systemd-.*|tss|uuidd|alpm|git|avahi|cups|cups-browsed|lp|_talkd|polkitd|rtkit|qemu|brltty|gluster|rpc|libvirt-qemu|pcscd|nvidia-persistenced|sddm|builder|admin)$'
+
+declare -A C=()
+declare -a SSH_KEYS=()
+
+parse() {
+  local file=$1 line n=0 key value
+  [ -f "$file" ] || die "no $file"
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    [[ $line =~ ^([A-Z_]+)=(.*)$ ]] || die "$file:$n: not a KEY=value line"
+    key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+    [[ $value != *[$'\x01'-$'\x1f\x7f']* ]] || die "$file:$n: $key has control characters"
+    case $key in
+      SSH_KEY) SSH_KEYS+=("$value") ;;
+      USERNAME|PASSWORD_HASH|HOSTNAME|TIMEZONE|WIFI_SSID|WIFI_PSK|CREDENTIAL|FULL_NAME|EMAIL)
+        [ -z "${C[$key]+x}" ] || die "$file:$n: $key given twice"
+        C[$key]=$value ;;
+      *) die "$file:$n: unknown key $key" ;;
+    esac
+  done <"$file"
+}
+
+system_account() {
+  awk -F: -v u="$1" '$1 == u && ($3 < 1000 || $3 == 65534) {found = 1} END {exit !found}' \
+    "$ROOT/etc/passwd" 2>/dev/null
+}
+existing_account() {
+  awk -F: -v u="$1" '$1 == u {found = 1} END {exit !found}' "$ROOT/etc/passwd" 2>/dev/null
+}
+account_home() {
+  awk -F: -v u="$1" '$1 == u {print $6; exit}' "$ROOT/etc/passwd" 2>/dev/null
+}
+
+validate() {
+  local LC_ALL=C
+  local u=${C[USERNAME]:-} k ssid psk zone
+  [ -n "$u" ] || die "USERNAME is required"
+  [[ $u =~ $USERNAME_RE ]] || die "USERNAME '$u' must match $USERNAME_RE"
+  [[ ! $u =~ $RESERVED ]] || die "USERNAME '$u' is reserved"
+  ! system_account "$u" || die "USERNAME '$u' is a system account"
+  existing_account "$u" && [ "$(cat "$STATE/user" 2>/dev/null)" != "$u" ] &&
+    die "USERNAME '$u' already exists and was not created by firstboot"
+  [[ ${C[PASSWORD_HASH]:-} =~ $HASH_RE ]] || die "PASSWORD_HASH must be a sha512-crypt hash (\$6\$...)"
+  C[HOSTNAME]=${C[HOSTNAME]:-akita}
+  [[ ${C[HOSTNAME]} =~ $HOSTNAME_RE ]] || die "HOSTNAME must be 1-63 letters, digits or dashes"
+  C[TIMEZONE]=${C[TIMEZONE]:-UTC}
+  [[ ${C[TIMEZONE]} =~ $TZ_RE && ${C[TIMEZONE]} != *..* ]] || die "TIMEZONE is not a zone name"
+  zone=$ROOT/usr/share/zoneinfo/${C[TIMEZONE]}
+  if [ ! -f "$zone" ]; then
+    warn "TIMEZONE '${C[TIMEZONE]}' is not in /usr/share/zoneinfo; using UTC"
+    C[TIMEZONE]=UTC
+  fi
+  for k in "${SSH_KEYS[@]}"; do
+    [[ $k =~ $SSHKEY_RE ]] || die "an SSH_KEY is not one OpenSSH public key line"
+  done
+  ssid=${C[WIFI_SSID]-} psk=${C[WIFI_PSK]-}
+  if [ -n "${C[WIFI_PSK]+x}" ] && [ -z "${C[WIFI_SSID]+x}" ]; then die "WIFI_PSK without WIFI_SSID"; fi
+  if [ -n "${C[WIFI_SSID]+x}" ]; then
+    [ "$(printf %s "$ssid" | wc -c)" -ge 1 ] && [ "$(printf %s "$ssid" | wc -c)" -le 32 ] ||
+      die "WIFI_SSID must be 1-32 bytes"
+    if [ -n "${C[WIFI_PSK]+x}" ]; then
+      [[ $psk =~ ^[\ -~]{8,63}$ || $psk =~ ^[0-9A-Fa-f]{64}$ ]] ||
+        die "WIFI_PSK must be 8-63 printable ASCII characters or 64 hex digits"
+    fi
+  fi
+  C[CREDENTIAL]=${C[CREDENTIAL]:-password}
+  [[ ${C[CREDENTIAL]} =~ ^(pin|password)$ ]] || die "CREDENTIAL must be pin or password"
+}
+
+group_exists() { grep -qx "$1:.*" "$ROOT/etc/group" 2>/dev/null; }
+
+# Run a command in the target. In a mounted root of another architecture,
+# the account commands may not run; the caller says so and continues with
+# what can be done offline.
+run_root() {
+  if in_target; then "$@"; else chroot "$ROOT" "$@"; fi
+}
+
+set_hostname() {
+  if in_target && have hostnamectl; then
+    hostnamectl set-hostname "${C[HOSTNAME]}"
+  else
+    printf '%s\n' "${C[HOSTNAME]}" >"$ROOT/etc/hostname"
+  fi
+  say "host name ${C[HOSTNAME]}"
+}
+
+set_timezone() {
+  ln -sfn "/usr/share/zoneinfo/${C[TIMEZONE]}" "$ROOT/etc/localtime"
+  printf '%s\n' "${C[TIMEZONE]}" >"$ROOT/etc/timezone"
+  say "time zone ${C[TIMEZONE]}"
+}
+
+create_user() {
+  local u=${C[USERNAME]} groups=() shell=/bin/sh
+  [ -x "$ROOT/bin/bash" ] && shell=/bin/bash
+  [ -x "$ROOT/usr/bin/bash" ] && shell=/usr/bin/bash
+  group_exists wheel && groups+=(wheel)
+  group_exists sudo && groups+=(sudo)
+  if existing_account "$u"; then
+    say "user $u already exists; setting its password"
+    printf '%s:%s\n' "$u" "${C[PASSWORD_HASH]}" | run_root chpasswd -e
+  elif [ "${AKITA_FIRSTBOOT_NO_CHROOT:-0}" = 1 ] && ! in_target; then
+    warn "not creating $u in an offline foreign root; run: useradd -m -G wheel $u"
+  else
+    local opts=(-m -s "$shell")
+    [ ${#groups[@]} -eq 0 ] || opts+=(-G "$(IFS=,; echo "${groups[*]}")")
+    run_root useradd "${opts[@]}" "$u"
+    printf '%s:%s\n' "$u" "${C[PASSWORD_HASH]}" | run_root chpasswd -e
+    say "user $u created${groups[*]:+ (groups ${groups[*]})}"
+  fi
+  mkdir -p "$STATE"
+  printf '%s\n' "$u" >"$STATE/user"
+  if [ -d "$ROOT/etc/sudoers.d" ] && [ -d "$ROOT/usr/bin" ] && group_exists wheel; then
+    printf '%%wheel ALL=(ALL:ALL) ALL\n' >"$ROOT/etc/sudoers.d/10-akita-wheel"
+    chmod 440 "$ROOT/etc/sudoers.d/10-akita-wheel"
+  fi
+  if [ -n "${C[FULL_NAME]:-}${C[EMAIL]:-}" ]; then
+    local home
+    home=$(account_home "$u")
+    [ -n "$home" ] || home=/home/$u
+    if [ -d "$ROOT$home" ]; then
+      {
+        [ -z "${C[FULL_NAME]:-}" ] || printf '[user]\n\tname = %s\n' "${C[FULL_NAME]}"
+        [ -z "${C[EMAIL]:-}" ] || printf '[user]\n\temail = %s\n' "${C[EMAIL]}"
+      } >"$ROOT$home/.gitconfig"
+      if in_target; then chown "$u" "$home/.gitconfig" 2>/dev/null || true; fi
+    fi
+  fi
+}
+
+install_keys() {
+  local u=${C[USERNAME]} home k
+  [ ${#SSH_KEYS[@]} -gt 0 ] || return 0
+  mkdir -p "$ROOT/root/.ssh" && chmod 700 "$ROOT/root/.ssh"
+  : >"$ROOT/root/.ssh/authorized_keys"
+  for k in "${SSH_KEYS[@]}"; do printf '%s\n' "$k" >>"$ROOT/root/.ssh/authorized_keys"; done
+  chmod 600 "$ROOT/root/.ssh/authorized_keys"
+  home=$(account_home "$u")
+  [ -n "$home" ] || home=/home/$u
+  mkdir -p "$ROOT$home/.ssh" && chmod 700 "$ROOT$home/.ssh"
+  : >"$ROOT$home/.ssh/authorized_keys"
+  for k in "${SSH_KEYS[@]}"; do printf '%s\n' "$k" >>"$ROOT$home/.ssh/authorized_keys"; done
+  chmod 600 "$ROOT$home/.ssh/authorized_keys"
+  if in_target; then
+    chown -R "$u" "$home/.ssh" 2>/dev/null || true
+  else
+    local uid gid
+    uid=$(awk -F: -v u="$u" '$1 == u {print $3; exit}' "$ROOT/etc/passwd")
+    gid=$(awk -F: -v u="$u" '$1 == u {print $4; exit}' "$ROOT/etc/passwd")
+    [ -z "$uid" ] || [ -z "$gid" ] || chown -R "$uid:$gid" "$ROOT$home/.ssh" 2>/dev/null || true
+  fi
+  say "SSH key installed for root and $u"
+}
+
+configure_sshd() {
+  mkdir -p "$ROOT/etc/ssh/sshd_config.d"
+  cat >"$ROOT/etc/ssh/sshd_config.d/10-akita.conf" <<'EOF'
+# Written by akita-firstboot: the owner's key may log in as root, passwords
+# may not. Remove this file to go back to the distribution default.
+PermitRootLogin prohibit-password
+PasswordAuthentication yes
+EOF
+}
+
+join_wifi() {
+  [ -n "${C[WIFI_SSID]+x}" ] || return 0
+  if ! in_target || ! have nmcli; then
+    say "Wi-Fi '${C[WIFI_SSID]}' left for NetworkManager (nmcli not available here)"
+    return 0
+  fi
+  local args=(device wifi connect "${C[WIFI_SSID]}")
+  [ -z "${C[WIFI_PSK]+x}" ] || args+=(password "${C[WIFI_PSK]}")
+  if nmcli "${args[@]}" >/dev/null 2>&1; then
+    say "joined Wi-Fi '${C[WIFI_SSID]}'"
+  else
+    warn "could not join Wi-Fi '${C[WIFI_SSID]}'; connect later with nmcli"
+  fi
+}
+
+enable_unit() {
+  local unit=$1
+  if in_target; then
+    have systemctl && systemctl enable --now "$unit" >/dev/null 2>&1 || true
+    return 0
+  fi
+  [ -f "$ROOT/usr/lib/systemd/system/$unit" ] || return 0
+  install -d "$ROOT/etc/systemd/system/multi-user.target.wants"
+  ln -sfn "/usr/lib/systemd/system/$unit" \
+    "$ROOT/etc/systemd/system/multi-user.target.wants/$unit"
+}
+
+enable_services() {
+  [ -d "$ROOT/usr/lib/systemd/system" ] || return 0
+  local unit
+  for unit in sshd.service ssh.service NetworkManager.service systemd-networkd.service; do
+    enable_unit "$unit"
+  done
+}
+
+cleanup() {
+  rm -f "$CONF"
+  mkdir -p "$STATE"
+  date -u +%Y-%m-%dT%H:%M:%SZ >"$MARKER"
+  if in_target && have systemctl; then
+    systemctl disable akita-firstboot.service >/dev/null 2>&1 || true
+  fi
+  rm -f "$ROOT/etc/systemd/system/multi-user.target.wants/akita-firstboot.service"
+}
+
+main() {
+  [ "${1:-}" = --check ] && { parse "$CONF"; validate; echo "ok - $CONF"; return 0; }
+  parse "$CONF"
+  validate
+  [ -d "$ROOT/etc" ] || die "$ROOT is not a Linux root"
+  set_hostname
+  set_timezone
+  create_user
+  install_keys
+  configure_sshd
+  join_wifi
+  enable_services
+  cleanup
+  say "done; answers removed. Change anything later with the distribution's own tools."
+}
+
+main "$@"

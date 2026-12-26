@@ -1,0 +1,151 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Assemble a root image from a prepared tree, inside a Debian container.
+# Started by tools/build-rootfs; its mounts:
+#   /in/root          the distribution tree (read-only)
+#   /in/modules.tar.zst  the kernel's modules (read-only, optional)
+#   /in/ssh           public keys for root (read-only, optional)
+#   /src              this repository (read-only)
+#   /out              where root.img and MANIFEST go
+# Environment: DEVICE, DISTRO, REL, HOSTNAME, LABEL, VERSION, OUT_UID,
+# OUT_GID, MODULES_SHA256, FIRSTBOOT (1), SUPPORT (1), ALLOW_NO_KEY (1),
+# OWNER_IMAGE (optional path to the mounted owner factory/vendor image).
+set -euo pipefail
+
+R=/work/root
+say() { printf '\033[1m==> %s\033[0m\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+out_owner=$(stat -c %u:%g /out)
+trap 'chown -R "$out_owner" /out 2>/dev/null || true' EXIT
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get -qq update >/dev/null
+if [ "$(uname -m)" = aarch64 ]; then
+  apt-get -qq install -y --no-install-recommends \
+    e2fsprogs zstd kmod gcc unzip android-sdk-libsparse-utils >/dev/null
+  cc=cc
+else
+  apt-get -qq install -y --no-install-recommends \
+    e2fsprogs zstd kmod gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+    unzip android-sdk-libsparse-utils >/dev/null
+  cc=aarch64-linux-gnu-gcc
+fi
+
+say "Copying the $DISTRO tree"
+mkdir -p "$R"
+cp -a /in/root/. "$R"/
+[ -f "$R/etc/os-release" ] || die "the tree has no /etc/os-release"
+[ -f "$R/etc/passwd" ] || die "the tree has no /etc/passwd"
+
+if [ "${SUPPORT:-1}" = 1 ]; then
+  support_args=(--root "$R" --cc "$cc")
+  if [ -n "${OWNER_IMAGE:-}" ]; then
+    [ -f "$OWNER_IMAGE" ] || die "owner image $OWNER_IMAGE is not mounted"
+    support_args+=(--owner-image "$OWNER_IMAGE")
+  fi
+  /src/tools/install-device-support "${support_args[@]}"
+fi
+
+if [ -f /in/modules.tar.zst ]; then
+  say "Installing kernel modules ($REL)"
+  # A usrmerged root has /lib -> usr/lib; an older one keeps /lib/modules.
+  if [ -d "$R/lib/modules" ] && [ ! -L "$R/lib/modules" ]; then
+    mdir=lib/modules
+  else
+    mdir=usr/lib/modules
+  fi
+  mkdir -p "$R/$mdir"
+  zstd -dc /in/modules.tar.zst | tar -C "$R/$mdir" -xf -
+  depmod -b "$R" -m "/$mdir" "$REL"
+  [ -e "$R/$mdir/$REL/modules.dep" ] || [ -e "$R/$mdir/$REL/modules.dep.bin" ] ||
+    die "depmod wrote no index for $REL"
+else
+  die "no /in/modules.tar.zst: build the kernel's modules first (tools/build-kernel)"
+fi
+
+say "Settling the first boot"
+install -d -m 0755 "$R/etc/akita"
+printf '%s\n' "${VERSION:-0}" >"$R/etc/akita/support-version"
+printf '%s\n' "${HOSTNAME:-akita}" >"$R/etc/hostname"
+: >"$R/etc/machine-id"
+install -d -m 0700 "$R/root/.ssh"
+install -d -m 0755 "$R/etc/systemd/system"
+ln -sfn /dev/null "$R/etc/systemd/system/systemd-firstboot.service"
+[ -e "$R/etc/locale.conf" ] || printf 'LANG=C.UTF-8\n' >"$R/etc/locale.conf"
+[ -e "$R/etc/localtime" ] || [ -L "$R/etc/localtime" ] ||
+  ln -s /usr/share/zoneinfo/UTC "$R/etc/localtime"
+if [ ! -e "$R/etc/resolv.conf" ] && [ ! -L "$R/etc/resolv.conf" ]; then
+  printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' >"$R/etc/resolv.conf"
+fi
+
+# Root stays locked; the owner's key is the way in on a fresh image. The
+# installer's firstboot.conf creates the account later.
+if compgen -G '/in/ssh/*.pub' >/dev/null; then
+  cat /in/ssh/*.pub >"$R/root/.ssh/authorized_keys"
+  chmod 700 "$R/root/.ssh"
+  chmod 600 "$R/root/.ssh/authorized_keys"
+elif [ "${ALLOW_NO_KEY:-0}" != 1 ]; then
+  die "no SSH public key (add --ssh-key FILE, or accept a locked image with --no-ssh-keys)"
+fi
+install -d -m 0755 "$R/etc/ssh/sshd_config.d"
+cat >"$R/etc/ssh/sshd_config.d/10-akita-root.conf" <<'EOF'
+# A fresh image has no user, so root logs in by key until firstboot makes one.
+PermitRootLogin prohibit-password
+EOF
+
+# Enable what the phone needs at boot. systemd-networkd owns usb0; NetworkManager
+# and sshd start too when the distribution ships them.
+wants=$R/etc/systemd/system/multi-user.target.wants
+install -d -m 0755 "$wants"
+for unit in sshd.service ssh.service systemd-networkd.service systemd-resolved.service NetworkManager.service bluetooth.service; do
+  [ -f "$R/usr/lib/systemd/system/$unit" ] || continue
+  ln -sfn "/usr/lib/systemd/system/$unit" "$wants/$unit"
+done
+if [ "${FIRSTBOOT:-1}" = 1 ] && [ -f "$R/usr/lib/systemd/system/akita-firstboot.service" ]; then
+  ln -sfn /usr/lib/systemd/system/akita-firstboot.service "$wants/akita-firstboot.service"
+fi
+
+# Fedora and others label files for SELinux. A tree built by dnf --installroot
+# has no policy unless the caller asked for one; when a policy is present,
+# relabel on the first boot rather than run with stale labels.
+if [ -f "$R/etc/selinux/config" ]; then
+  sed -i 's/^SELINUX=.*/SELINUX=permissive/' "$R/etc/selinux/config"
+  : >"$R/.autorelabel"
+fi
+
+# Lock every account. The owner comes from firstboot.conf (or a tool in the
+# image); no shared password exists in a published image.
+if [ -f "$R/etc/shadow" ]; then
+  sed -i -E 's/^(root|alarm|fedora|liveuser):[^:]*:/\1:!:/' "$R/etc/shadow"
+fi
+
+{
+  echo "# akita root image"
+  echo "device: ${DEVICE:-akita}"
+  echo "distribution: $DISTRO"
+  echo "version: ${VERSION:-0}"
+  echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "root label: ${LABEL:-akita-root}"
+  echo "kernel release: $REL"
+  echo "kernel modules: $REL (tarball sha256 ${MODULES_SHA256:-unknown})"
+  echo "ssh keys: $(compgen -G '/in/ssh/*.pub' | wc -l)"
+  echo "first boot: akita-firstboot (no answers until an installer writes /etc/akita/firstboot.conf)"
+  [ -z "${OWNER_IMAGE:-}" ] || echo "owner data: provisioned from the owner's image (private; not in the kit)"
+} >/out/MANIFEST
+chown "$out_owner" /out/MANIFEST
+
+if [ "${TREE:-0}" = 1 ]; then
+  say "Copying the tree for an NFS/PC root"
+  rm -rf /out/tree
+  mkdir -p /out/tree
+  cp -a "$R"/. /out/tree/
+  chown -R "$out_owner" /out/tree
+  exit 0
+fi
+
+say "Making the ext4 image (label ${LABEL:-akita-root})"
+size=${IMAGE_MB:-$(($(du -sm "$R" | cut -f1) * 13 / 10 + 512))}
+[[ $size =~ ^[1-9][0-9]{2,5}$ ]] || die "IMAGE_MB must be at least 100"
+mke2fs -q -t ext4 -L "${LABEL:-akita-root}" -d "$R" /out/root.img "${size}M"
+fsck=$(e2fsck -fn /out/root.img 2>&1) || { echo "$fsck" >&2; die "the image does not check clean"; }
+chown "$out_owner" /out/root.img

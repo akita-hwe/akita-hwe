@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Wait for Pixel 8a S5300 modem CP ONLINE
+Requires=akita-modem.service
+After=akita-modem.service
+Before=ModemManager.service
+ConditionPathExists=/usr/lib/akita-vendor/akita-modem-cp
+
+[Service]
+Type=oneshot
+# Cold CP boot can take well over two minutes (especially with the root on
+# NFS); give it enough time so ModemManager never starts before ONLINE.
+ExecStart=/usr/lib/akita-vendor/akita-modem-cp wait-online 240
+TimeoutStartSec=250
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Load the mainline Type-C/PD stack (TCPM + TCPCI + MAX77759/77779 TCPC).
+# Kept separate from akita-charger so the TCPC's USB2 data switch is only
+# driven when wanted during the staged bring-up.
+set -u
+
+MODDIR=/lib/modules/akita
+say() { echo "akita: $*"; }
+
+for name in tcpm tcpci tcpci_maxim; do
+  grep -q "^$name " /proc/modules 2>/dev/null && continue
+  [ -f "$MODDIR/$name.ko" ] || { say "missing $MODDIR/$name.ko"; exit 1; }
+  insmod "$MODDIR/$name.ko" 2>/dev/null || { say "could not load $name"; exit 1; }
+done
+say "Type-C/PD stack loaded (TCPM + max77759 TCPC)"

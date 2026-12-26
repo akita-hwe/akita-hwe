@@ -1,0 +1,23 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# The kit's tests: no phone, no Docker, no network. They parse every script
+# and exercise the parts that can run on a build machine.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+for f in tools/* tools/lib/*.sh distro/* initramfs/init userspace/bin/akita-* userspace/libexec/akita-firstboot; do
+  [ -f "$f" ] || continue
+  case $f in
+    *.py) continue ;;
+    *.c) continue ;;
+  esac
+  head -n1 "$f" | grep -q python && continue
+  bash -n "$f" || { echo "not ok - $f parses" >&2; exit 1; }
+done
+sh -n initramfs/init
+echo "ok - scripts parse"
+
+for t in tests/install-support tests/firstboot tests/build-images-dry tests/rootfs-args tests/flash-plan tests/write-firstboot tests/root-on-pc tests/install-phone; do
+  echo "# $t"
+  "$t"
+done

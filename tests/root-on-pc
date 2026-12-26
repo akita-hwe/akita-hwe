@@ -1,0 +1,23 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# tools/root-on-pc --dry-run: the export, the link and the mount are printed,
+# and nothing on the host changes.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+: >"$tmp/root.img"
+out=$(tools/root-on-pc serve --image "$tmp/root.img" --mount "$tmp/mnt" \
+  --host-ip 172.16.42.2 --iface lo --dry-run)
+grep -q 'ip addr replace 172.16.42.2/24 dev lo' <<<"$out" || fail "the host address is not set"
+grep -q 'mount -o loop' <<<"$out" || fail "the image is not loop-mounted"
+grep -q 'exportfs -o rw,sync,no_subtree_check,no_root_squash,insecure 172.16.42.1:'"$tmp"'/mnt' <<<"$out" ||
+  fail "the runtime export is wrong"
+grep -q 'write /etc/exports' <<<"$out" && fail "the dry run writes an /etc/exports file" || true
+[ ! -e "$tmp/mnt" ] || fail "the dry run created the mount point"
+pass "serve --dry-run prints a complete plan and changes nothing"
+
+tools/root-on-pc --help >/dev/null || fail "--help failed"
+pass "--help prints the header"

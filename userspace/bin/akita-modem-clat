@@ -1,0 +1,347 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# akita-modem-clat -- keep a 464XLAT CLAT in sync with Android's mobile data call.
+#
+# Runs continuously (systemd service). Each pass inspects the Android rmnet
+# data interface(s):
+#
+#   * native IPv4 on rmnet  -> CLAT is torn down (not needed)
+#   * IPv6-only rmnet       -> discover the PLAT (NAT64) prefix, run clatd
+#   * no rmnet IPv6 call    -> CLAT is torn down
+#
+# Nothing about the SIM/carrier/interface/table/address is hardcoded:
+#   * the rmnet interface and its addresses are discovered from /sys/class/net
+#   * the NAT64 prefix is discovered at runtime:
+#       1. PREF64 option from a Router Advertisement (rdisc6, if installed)
+#       2. RFC 7050 DNS64 discovery against IPv6 resolvers from resolv.conf
+#       3. live-verified RFC 6052 well-known prefix (64:ff9b::/96) fallback
+#     A candidate is accepted only after a real DNS query through it succeeds.
+#   * the routing uses private tables owned by this script, not Android's
+#   * after starting clatd, an IPv4 DNS query through the tunnel is required
+#     to succeed or the tunnel is torn down and rediscovered.
+#
+# Optional overrides live in /etc/akita/modem-clat.conf (see the .example file).
+set -u
+
+PROBE=/usr/libexec/akita-modem-clat-probe.py
+STATE=/run/akita-modem-clat
+CONF=/etc/akita/modem-clat.conf
+
+# Private routing tables and rule priority owned by this script.
+TBL_CLAT=51998
+TBL_UPLINK=51999
+RULE_PREF=30000
+CLAT_DEV=clat
+
+# Defaults; overridable from /etc/akita/modem-clat.conf.
+PLAT_PREFIX=""
+PROBE_TARGETS=""
+ALLOW_WKP=1
+IDLE=5
+RETRY=20
+VERIFY_INTERVAL=300
+CLAT_DEV_OVERRIDE=""
+MOBILE_GLOB="rmnet*"
+[ -r "$CONF" ] && . "$CONF"
+[ -n "${CLAT_DEV_OVERRIDE:-}" ] && CLAT_DEV=$CLAT_DEV_OVERRIDE
+
+# Prefer the system's own public IPv4 resolvers as verification targets
+# (they can be reached through NAT64); built-ins only if there are none.
+if [ -z "${PROBE_TARGETS:-}" ]; then
+	PROBE_TARGETS=$(python3 - <<'PY' 2>/dev/null || true
+import ipaddress
+out = []
+try:
+    with open("/etc/resolv.conf") as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 2 and p[0] == "nameserver" and ":" not in p[1]:
+                a = ipaddress.IPv4Address(p[1])
+                if a.is_global and str(a) not in out:
+                    out.append(str(a))
+except OSError:
+    pass
+print(" ".join(out[:3]) or "8.8.8.8 1.1.1.1 9.9.9.9")
+PY
+)
+	[ -n "${PROBE_TARGETS:-}" ] || PROBE_TARGETS="8.8.8.8 1.1.1.1 9.9.9.9"
+fi
+
+child=""
+current=""
+announced=""
+PREFIX=""
+
+log() { printf '%s akita-modem-clat: %s\n' "$(date '+%F %T')" "$*"; }
+
+# Prints the IPv6-only rmnet device, "native4", or "none".
+find_mobile() {
+	local d best="" v4=0
+
+	for d in /sys/class/net/$MOBILE_GLOB; do
+		[ -e "$d" ] || continue
+		d=${d##*/}
+		ip -6 -o addr show dev "$d" scope global 2>/dev/null |
+			grep -q . || continue
+		if ip -4 -o addr show dev "$d" scope global 2>/dev/null |
+			grep -q .; then
+			v4=1
+		elif [ -z "$best" ]; then
+			best=$d
+		fi
+	done
+	if [ "$v4" = 1 ]; then
+		echo native4
+	elif [ -n "$best" ]; then
+		echo "$best"
+	else
+		echo none
+	fi
+}
+
+# verify_prefix DEV PREFIX -- true if a DNS query through NAT64(PREFIX) really
+# answers over DEV. The probe is steered into our private mobile table for the
+# duration, so this stays a mobile-path test even if Wi-Fi also has IPv6.
+verify_prefix() {
+	local dev=$1 p=$2 rc
+	[ -n "$p" ] || return 1
+	ip -6 route replace default dev "$dev" table "$TBL_UPLINK" \
+		2>/dev/null || return 1
+	ip -6 rule del pref 4900 2>/dev/null || true
+	ip -6 rule add pref 4900 to "$p" lookup "$TBL_UPLINK" 2>/dev/null || true
+	# shellcheck disable=SC2086
+	"$PROBE" probe "$p" $PROBE_TARGETS >/dev/null 2>&1
+	rc=$?
+	ip -6 rule del pref 4900 2>/dev/null || true
+	return "$rc"
+}
+
+discover_prefix() {
+	local dev=$1 p srv target
+
+	if [ -f "$STATE/prefix" ]; then
+		p=$(cat "$STATE/prefix" 2>/dev/null || true)
+		if [ "$ALLOW_WKP" != 1 ] && [ "$p" = "64:ff9b::/96" ]; then
+			rm -f "$STATE/prefix"
+			p=""
+		fi
+		if [ -n "$p" ] && verify_prefix "$dev" "$p"; then
+			echo "$p"
+			return 0
+		fi
+		rm -f "$STATE/prefix"
+	fi
+
+	if [ -n "$PLAT_PREFIX" ]; then
+		if verify_prefix "$dev" "$PLAT_PREFIX"; then
+			echo "$PLAT_PREFIX"
+			return 0
+		fi
+		log "configured PLAT_PREFIX=$PLAT_PREFIX did not verify"
+	fi
+
+	# 1. PREF64 from a Router Advertisement (RFC 8781).
+	if command -v rdisc6 >/dev/null 2>&1; then
+		p=$(timeout 4 rdisc6 -1 -n -r 1 "$dev" 2>/dev/null |
+			sed -n 's/.*[Pp][Rr][Ee][Ff]64[^:]*: *\([0-9a-fA-F:]*\/[0-9]*\).*/\1/p' |
+			head -n1)
+		if [ -n "$p" ] && verify_prefix "$dev" "$p"; then
+			echo "$p"
+			return 0
+		fi
+	fi
+
+	# 2. RFC 7050 DNS64 discovery against IPv6 resolvers from resolv.conf.
+	for srv in $(awk '/^[[:space:]]*nameserver/{print $2}' \
+		/etc/resolv.conf 2>/dev/null); do
+		case "$srv" in
+		*:*) ;;
+		*) continue ;;
+		esac
+		p=$("$PROBE" rfc7050 "$srv" 2>/dev/null || true)
+		if [ -n "$p" ] && verify_prefix "$dev" "$p"; then
+			echo "$p"
+			return 0
+		fi
+	done
+
+	# 3. RFC 6052 well-known prefix, only if it actually works.
+	if [ "$ALLOW_WKP" = 1 ] && verify_prefix "$dev" "64:ff9b::/96"; then
+		echo "64:ff9b::/96"
+		return 0
+	fi
+
+	return 1
+}
+
+stop_clat() {
+	local i
+	if [ -n "$child" ]; then
+		kill -TERM "$child" 2>/dev/null || true
+		for i in $(seq 1 25); do
+			kill -0 "$child" 2>/dev/null || break
+			sleep 0.2
+		done
+		kill -KILL "$child" 2>/dev/null || true
+		wait "$child" 2>/dev/null || true
+		child=""
+	fi
+	# TAYGA is clatd's child; make sure no orphan survives a hard kill.
+	pkill -x tayga 2>/dev/null || true
+	if [ -e "/sys/class/net/$CLAT_DEV" ]; then
+		ip link del "$CLAT_DEV" 2>/dev/null || true
+	fi
+}
+
+clean_rules() {
+	# Our uplink rule, clatd's return-traffic rule, and our private tables.
+	ip -6 rule del pref "$RULE_PREF" 2>/dev/null || true
+	if ip -6 rule show 2>/dev/null | grep -q "lookup $TBL_CLAT"; then
+		ip -6 rule del pref 0 lookup "$TBL_CLAT" 2>/dev/null || true
+		ip -6 rule del pref 1 lookup "$TBL_CLAT" 2>/dev/null || true
+	fi
+	ip -6 route flush table "$TBL_CLAT" 2>/dev/null || true
+	ip -6 route flush table "$TBL_UPLINK" 2>/dev/null || true
+}
+
+teardown() {
+	stop_clat
+	clean_rules
+	current=""
+}
+
+start_clat() {
+	local dev=$1 prefix=$2 i
+
+	mkdir -p "$STATE"
+	cat >"$STATE/clatd.conf" <<EOF
+# generated by akita-modem-clat -- do not edit
+plat-dev=$dev
+plat-prefix=$prefix
+ctmark=0
+v4-conncheck-enable=0
+route-table=$TBL_CLAT
+clat-dev=$CLAT_DEV
+EOF
+
+	ip -6 route replace default dev "$dev" table "$TBL_UPLINK" || return 1
+	ip -6 rule del pref "$RULE_PREF" 2>/dev/null || true
+	ip -6 rule add pref "$RULE_PREF" iif "$CLAT_DEV" lookup "$TBL_UPLINK" \
+		2>/dev/null || true
+
+	clatd -c "$STATE/clatd.conf" >>"$STATE/clatd.log" 2>&1 &
+	child=$!
+	for i in $(seq 1 50); do
+		kill -0 "$child" 2>/dev/null || break
+		[ -e "/sys/class/net/$CLAT_DEV" ] && break
+		sleep 0.2
+	done
+	sleep 0.5
+	if ! kill -0 "$child" 2>/dev/null ||
+		[ ! -e "/sys/class/net/$CLAT_DEV" ]; then
+		log "clatd failed (prefix $prefix): $(tail -n 2 "$STATE/clatd.log" 2>/dev/null | tr '\n' ' ')"
+		return 1
+	fi
+	# shellcheck disable=SC2086
+	if "$PROBE" dns4 --dev "$CLAT_DEV" $PROBE_TARGETS >/dev/null 2>&1; then
+		log "CLAT up on $dev with prefix $prefix"
+		return 0
+	fi
+	log "CLAT tunnel on $dev did not pass IPv4 traffic (prefix $prefix)"
+	return 1
+}
+
+cleanup() {
+	teardown
+}
+trap cleanup EXIT
+trap 'exit 0' TERM INT
+
+mkdir -p "$STATE"
+last_verify=$(date +%s)
+while :; do
+	target=$(find_mobile)
+	case "$target" in
+	native4)
+		if [ -n "$current" ]; then
+			log "mobile has native IPv4; tearing down CLAT"
+			teardown
+		fi
+		PREFIX=""
+		if [ "$announced" != native4 ]; then
+			log "mobile IPv4 present; CLAT not needed"
+			announced=native4
+		fi
+		sleep "$IDLE"
+		continue
+		;;
+	none)
+		if [ -n "$current" ]; then
+			log "no IPv6 mobile data call; tearing down CLAT"
+			teardown
+		fi
+		PREFIX=""
+		if [ "$announced" != none ]; then
+			log "waiting for an IPv6 mobile data call (rmnet)"
+			announced=none
+		fi
+		sleep "$IDLE"
+		continue
+		;;
+	esac
+
+	if [ -z "$PREFIX" ]; then
+		PREFIX=$(discover_prefix "$target" || true)
+	fi
+	if [ -z "$PREFIX" ]; then
+		if [ -n "$current" ]; then
+			teardown
+		fi
+		if [ "$announced" != noprefix ]; then
+			log "mobile $target is IPv6-only but no working NAT64 prefix was found"
+			announced=noprefix
+		fi
+		sleep "$RETRY"
+		continue
+	fi
+
+	key="$target|$PREFIX"
+	if [ -n "$current" ] && { [ "$current" != "$key" ] ||
+		[ -z "$child" ] || ! kill -0 "$child" 2>/dev/null ||
+		[ ! -e "/sys/class/net/$CLAT_DEV" ]; }; then
+		log "CLAT state changed; restarting ($current -> $key)"
+		teardown
+	fi
+
+	if [ -z "$current" ]; then
+		if start_clat "$target" "$PREFIX"; then
+			current=$key
+			printf '%s\n' "$PREFIX" >"$STATE/prefix"
+			announced=""
+			last_verify=$(date +%s)
+		else
+			teardown
+			PREFIX=""
+			rm -f "$STATE/prefix"
+			sleep "$RETRY"
+			continue
+		fi
+	fi
+
+	# Re-check the tunnel end to end while it runs; a stale prefix or a dead
+	# carrier mapping must not silently persist until the next setup.
+	now=$(date +%s)
+	if [ $((now - last_verify)) -ge "$VERIFY_INTERVAL" ]; then
+		last_verify=$now
+		# shellcheck disable=SC2086
+		if ! "$PROBE" dns4 --dev "$CLAT_DEV" $PROBE_TARGETS \
+			>/dev/null 2>&1; then
+			log "CLAT stopped passing IPv4 traffic; rediscovering"
+			teardown
+			PREFIX=""
+			rm -f "$STATE/prefix"
+			continue
+		fi
+	fi
+	sleep "$IDLE"
+done

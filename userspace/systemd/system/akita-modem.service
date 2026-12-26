@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Pixel 8a S5300 modem CP bring-up
+Wants=akita-modem-oem.service
+After=local-fs.target systemd-udevd.service akita-modem-oem.service
+Before=akita-modem-online.service
+ConditionPathExists=/usr/lib/akita-vendor/akita-vendor-chroot
+ConditionPathExists=/etc/akita/modem-nv.sha256
+
+[Service]
+Type=simple
+# Load the zuma PCIe link, SHM and CPIF in order; the blacklist only stops
+# alias autoloading, explicit modprobe is intentional.
+ExecStartPre=-/usr/bin/modprobe phy_zuma_pcie
+ExecStartPre=/usr/bin/modprobe pcie_gs201_cp allow_hw=1
+ExecStartPre=/usr/bin/modprobe shm_ipc
+ExecStartPre=/usr/bin/modprobe cpif
+ExecStartPre=/usr/bin/akita-modem-cdt
+ExecStart=/usr/lib/akita-vendor/akita-vendor-chroot modem start
+ExecStop=/usr/lib/akita-vendor/akita-vendor-chroot modem stop
+TimeoutStartSec=200
+TimeoutStopSec=30
+KillMode=mixed
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

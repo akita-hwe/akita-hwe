@@ -1,0 +1,139 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Start the Pixel 8a's AoC (the audio and sensor DSP), the sound card and the
+# two CS35L41 speaker amplifiers.
+#
+# Order matters and is stock's:
+#   1. Trusty, whose hwmgr.aoc service starts the AoC. trusty_ipc must be
+#      loaded before trusty_virtio, or Trusty never goes online and the GSA
+#      cannot connect until the next reboot.
+#   2. The GSA, which authenticates the image.
+#   3. The AoC's System MMU, mailboxes and core.
+#   4. The firmware (aoc.bin, from the phone's own vendor image).
+#   5. The amplifiers (the card's TDM 0 codecs), then the card itself, then
+#      the character devices. aoc_alsa_dev and aoc_channel_dev come before
+#      aoc_char_dev because aoc_char_dev takes any service still free,
+#      including the audio control channels, and the card would never probe.
+#
+# The AoC can be started only once per boot: a second firmware load takes a
+# running AoC down, and there is no reset. A marker is written before the
+# firmware is touched; if this boot dies here, the next one leaves the AoC
+# off until `akita-aoc-start --retry`.
+#
+#   akita-aoc-start [--retry]
+set -uo pipefail
+
+state=/var/lib/akita
+marker=$state/aoc-bringup-started
+loaded=/run/akita/aoc-loaded
+node=/sys/bus/platform/devices/154b0000.aoc
+
+log() { echo "akita-aoc: $*"; }
+
+for arg; do
+  case $arg in
+    --retry) rm -f "$marker" ;;
+    *) log "unknown argument $arg"; exit 2 ;;
+  esac
+done
+
+if [[ -e $marker ]]; then
+  log "the last bring-up ($(cat "$marker" 2>/dev/null)) never finished; leaving the AoC off this boot."
+  log "after checking the previous boot's log, retry with: akita-aoc-start --retry"
+  exit 0
+fi
+if [[ ! -e $node ]]; then
+  log "the AoC is not enabled in this DTB; nothing to do"
+  exit 0
+fi
+online=0
+if grep -q '^Services : [1-9]' "$node/services" 2>/dev/null; then
+  log "already online: $(head -1 "$node/services")"
+  online=1
+fi
+if ((!online)) && [[ -e $loaded ]]; then
+  log "the AoC was already started this boot but is not online; reboot to start it again"
+  exit 1
+fi
+if ((!online)) && ! grep -qa okay /proc/device-tree/trusty/status 2>/dev/null &&
+   ! grep -qa okay /proc/device-tree/soc@0/trusty/status 2>/dev/null; then
+  log "Trusty is not enabled in this DTB; the AoC cannot be started"
+  exit 1
+fi
+
+fw=
+if ((!online)); then
+  for d in /usr/lib/firmware/updates /usr/lib/firmware; do
+    [[ -e $d/aoc.bin ]] && fw=$d/aoc.bin && break
+  done
+  if [[ -z $fw ]]; then
+    log "no aoc.bin (extract it from the phone's own vendor image)"
+    exit 0
+  fi
+fi
+
+mkdir -p "$state" "${loaded%/*}"
+if ((!online)); then
+  date -Is > "$marker"
+  sync -f "$marker" 2>/dev/null || sync
+fi
+
+finish() { rm -f "$marker" 2>/dev/null; sync -f "$state" 2>/dev/null || sync; }
+fail() { log "$*"; finish; exit 1; }
+
+if ((!online)); then
+  # 1. Trusty, in this order
+  for m in trusty_core trusty_log trusty_ipc trusty_virtio; do
+    modprobe "$m" || fail "$m failed"
+  done
+  for _ in $(seq 50); do [[ -c /dev/trusty-ipc-dev0 ]] && break; sleep 0.2; done
+  [[ -c /dev/trusty-ipc-dev0 ]] || fail "no /dev/trusty-ipc-dev0"
+
+  # 2. The GSA
+  modprobe gsa || fail "gsa failed"
+
+  # 3. The AoC's System MMU, mailboxes and core
+  for m in gs201_aoc_sysmmu mailbox_wc aoc_core; do
+    modprobe "$m" || fail "$m failed"
+  done
+  for _ in $(seq 25); do [[ -w $node/firmware ]] && break; sleep 0.2; done
+  [[ -w $node/firmware ]] || fail "the AoC core did not bind ($node/firmware missing)"
+
+  # zuma: cycle the sensor rails before the firmware load. A warm boot leaves
+  # them powered, and the AoC's I3C LSM6DSV then keeps its old session state;
+  # powering them off briefly and back on makes the AoC re-probe every sensor.
+  if [[ -w $node/sensor_power_enable ]]; then
+    echo 0 > "$node/sensor_power_enable" || true
+    sleep 0.15
+    echo 1 > "$node/sensor_power_enable" || true
+  fi
+
+  # 4. Firmware: the core loads, authenticates and starts it in the background
+  date -Is > "$loaded"
+  echo aoc.bin > "$node/firmware" || fail "firmware load request failed"
+  for _ in $(seq 75); do
+    grep -q '^Services : [1-9]' "$node/services" 2>/dev/null && break
+    sleep 0.2
+  done
+  grep -q '^Services : [1-9]' "$node/services" 2>/dev/null ||
+    fail "no AoC services after 15 s (see dmesg)"
+fi
+
+# 5. The amplifiers, the card, the services
+modprobe snd_soc_cs35l41_spi 2>/dev/null || log "warning: the amplifier driver did not load"
+for m in aoc_channel_dev aoc_alsa_dev aoc_char_dev; do
+  modprobe "$m" || log "warning: $m failed"
+done
+# /proc files report size 0: grep the file, do not test it with -s
+for _ in $(seq 150); do
+  grep -q aoc /proc/asound/cards 2>/dev/null && break
+  sleep 0.2
+done
+
+log "up: $(head -1 "$node/services" 2>/dev/null)"
+if grep -q aoc /proc/asound/cards 2>/dev/null; then
+  log "sound card: $(grep aoc /proc/asound/cards | head -1)"
+else
+  log "warning: the AoC is online but no sound card bound (see dmesg)"
+fi
+finish

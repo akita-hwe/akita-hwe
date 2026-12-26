@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# Bring up the Pixel 8a display driver at boot, hang-safe. gs_decon is
+# blacklisted for autoload, so this script is the only thing that loads it;
+# a load that hangs leaves a marker and the next boot stays on simpledrm.
+[Unit]
+Description=Bring up the Pixel 8a display driver (hang-safe)
+After=local-fs.target systemd-modules-load.service
+Before=display-manager.service
+ConditionPathExists=/sys/bus/platform/devices/19470000.display-controller
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/akita-display-start
+RemainAfterExit=yes
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

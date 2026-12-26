@@ -1,0 +1,143 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Boot the Pixel 8a into the selected slot (default slot B) and serve its PC
+# root until the USB link is up.
+#
+#   tools/boot-slot-b [--slot a|b] [--serial SERIAL] [--iface IF]
+#                     [--fastboot-wait SECONDS]
+#
+# Step by step:
+#   1. if the phone is in Android (adb), `adb reboot bootloader`
+#   2. wait for it in fastboot, then `fastboot --set-active=<slot>`
+#   3. `fastboot reboot`
+#   4. run `tools/root-on-pc serve`, which waits up to 60 seconds for the
+#      phone's USB network interface, mounts the image and exports it.
+#
+#   --slot a|b             target slot (default b; AKITA_SLOT=a|b works too)
+#   --serial SERIAL        the phone, if more than one is visible
+#   --iface IF             the PC's USB interface (default: detect it)
+#   --fastboot-wait SEC    seconds to wait for fastboot (default 60)
+#
+# It writes no partition and touches no userdata. Needs adb/fastboot, and
+# sudo for root-on-pc serve.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=lib/common.sh
+source "$HERE/tools/lib/common.sh"
+load_device "$HERE/device.conf"
+
+slot=${AKITA_SLOT:-b}
+serial=""
+iface=""
+fastboot_wait=60
+while [ $# -gt 0 ]; do
+  case $1 in
+    --slot) slot=${2:?--slot needs a or b}; shift ;;
+    --serial) serial=${2:?--serial needs a value}; shift ;;
+    --iface) iface=${2:?--iface needs a value}; shift ;;
+    --fastboot-wait) fastboot_wait=${2:?--fastboot-wait needs seconds}; shift ;;
+    -h|--help) source "$HERE/tools/lib/usage.sh"; usage_from_header "$0"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+  shift
+done
+case $slot in a|b) ;; *) die "--slot (or AKITA_SLOT) must be a or b" ;; esac
+[[ $fastboot_wait =~ ^[0-9]+$ ]] || die "--fastboot-wait must be seconds"
+need fastboot
+state=$HERE/out/pc-root/state.env
+pc_image=$HERE/out/pc-root/akita-pc-root.img
+if [ -f "$state" ]; then
+  saved_image=$(sed -n "s/^image='\(.*\)'$/\1/p" "$state" | sed -n 1p)
+  [ -z "$saved_image" ] || pc_image=$saved_image
+fi
+[ -f "$pc_image" ] ||
+  die "no PC root image ($pc_image); run tools/root-on-pc build first"
+[ -x "$HERE/tools/root-on-pc" ] || die "missing tools/root-on-pc"
+if [ "$(id -u)" != 0 ]; then
+  need sudo
+  say "tools/root-on-pc serve needs root; asking sudo once"
+  sudo -v || die "sudo is needed to serve the PC root"
+fi
+
+# If adb sees the phone in Android, reboot it into the bootloader.
+adb_ser=""
+adb_state=""
+if command -v adb >/dev/null 2>&1; then
+  mapfile -t adb_lines < <(adb devices 2>/dev/null | awk 'NR > 1 && NF >= 2 {print $1, $2}')
+  other_state=""
+  for line in "${adb_lines[@]}"; do
+    read -r s st <<<"$line"
+    if [ -n "$serial" ]; then
+      [ "$s" = "$serial" ] || continue
+      adb_ser=$s adb_state=$st
+      break
+    fi
+    if [ "$st" = device ]; then
+      [ -z "$adb_ser" ] || die "found more than one phone in adb; pass --serial"
+      adb_ser=$s adb_state=$st
+    else
+      other_state=$st
+    fi
+  done
+  [ -n "$adb_ser" ] || { adb_state=${other_state:-}; adb_ser=""; }
+fi
+if [ "$adb_state" = unauthorized ]; then
+  die "adb says the phone is unauthorized; accept USB debugging on it, or reboot it to the bootloader yourself"
+fi
+if [ "$adb_state" = device ]; then
+  say "Phone is in Android; rebooting to the bootloader"
+  adb -s "$adb_ser" reboot bootloader || die "adb reboot bootloader failed"
+elif [ -n "$adb_state" ]; then
+  note "adb reports the phone as '$adb_state'; waiting for fastboot"
+fi
+
+# Wait for fastboot (the phone may still be rebooting into the bootloader).
+fastboot_ready() {
+  local d
+  mapfile -t fb_devs < <(fastboot devices 2>/dev/null | awk 'NF {print $1}')
+  if [ -n "$serial" ]; then
+    for d in "${fb_devs[@]}"; do
+      [ "$d" = "$serial" ] && return 0
+    done
+    return 1
+  fi
+  if [ ${#fb_devs[@]} -eq 1 ]; then
+    serial=${fb_devs[0]}
+    return 0
+  fi
+  if [ ${#fb_devs[@]} -gt 1 ]; then
+    die "found ${#fb_devs[@]} phones in fastboot (${fb_devs[*]}); pass --serial"
+  fi
+  return 1
+}
+
+say "Waiting for the phone in fastboot"
+start=$SECONDS
+until fastboot_ready; do
+  (( SECONDS - start < fastboot_wait )) ||
+    die "no phone in fastboot after ${fastboot_wait}s (accept USB debugging in Android, or reboot the phone to the bootloader)"
+  sleep 1
+done
+
+fb() { fastboot -s "$serial" "$@"; }
+getvar() {
+  local key=$1
+  fb getvar "$key" 2>&1 | sed -n "s/^$key: *//p" | sed -n 1p
+}
+
+product=$(getvar product)
+[ "$product" = "${D[CODENAME]}" ] ||
+  die "this is '$product', not ${D[CODENAME]} (${D[NAME]}); refusing"
+cur=$(getvar current-slot)
+[ -z "$cur" ] || note "current slot: $cur"
+
+say "Setting slot $slot active"
+fb --set-active="$slot" || die "could not set slot $slot active"
+say "Rebooting into slot $slot"
+fb reboot || warn "fastboot reboot reported an error; still waiting for the phone"
+
+serve_args=()
+[ -z "$iface" ] || serve_args+=(--iface "$iface")
+say "Serving the PC root"
+"$HERE/tools/root-on-pc" serve "${serve_args[@]}" || die "tools/root-on-pc serve failed"
+say "Done: the phone's root is served from the PC"

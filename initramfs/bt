@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Print the battery, charger and (when loaded) Type-C/PD status.
+C=/sys/class/power_supply/max77759-charger
+B=/sys/class/power_supply/max170xx_battery
+
+[ -d "$C" ] || { echo "charger: not loaded"; C=; }
+[ -d "$B" ] || { echo "battery: gauge not loaded"; B=; }
+
+if [ -n "$C" ]; then
+  printf "charger: %s  online=%s  health=%s  type=%s\n" \
+    "$(cat "$C/status" 2>/dev/null)" "$(cat "$C/online" 2>/dev/null)" \
+    "$(cat "$C/health" 2>/dev/null)" "$(cat "$C/charge_type" 2>/dev/null)"
+fi
+if [ -n "$B" ]; then
+  printf "battery: %s  %s%%  %s uV  %s uA  %s dC\n" \
+    "$(cat "$B/status" 2>/dev/null)" "$(cat "$B/capacity" 2>/dev/null)" \
+    "$(cat "$B/voltage_now" 2>/dev/null)" "$(cat "$B/current_now" 2>/dev/null)" \
+    "$(cat "$B/temp" 2>/dev/null)"
+fi
+if [ -n "$C" ]; then
+  printf "limits:  input=%s uA  charge=%s uA  float=%s mV\n" \
+    "$(cat "$C/input_current_limit" 2>/dev/null)" \
+    "$(cat "$C/constant_charge_current_max" 2>/dev/null)" \
+    "$(cat "$C/constant_charge_voltage_max" 2>/dev/null)"
+fi
+
+for t in /sys/class/power_supply/tcpm-source-psy-*; do
+  [ -d "$t" ] || continue
+  printf "tcpm: online=%s  type=%s  vmax=%s uV  imax=%s uA\n" \
+    "$(cat "$t/online" 2>/dev/null)" "$(cat "$t/usb_type" 2>/dev/null)" \
+    "$(cat "$t/voltage_max" 2>/dev/null)" "$(cat "$t/current_max" 2>/dev/null)"
+done
+
+for z in /sys/class/thermal/thermal_zone*; do
+  [ -r "$z/type" ] || continue
+  name=$(cat "$z/type" 2>/dev/null)
+  case "$name" in
+    big-thermal|mid-thermal|little-thermal|gpu-thermal)
+      printf "thermal: %s=%s mC\n" "$name" "$(cat "$z/temp" 2>/dev/null)";;
+  esac
+done
+if [ -r /sys/module/max77759_charger/parameters/temp_guard ]; then
+  printf "guard: temp=%s  thermal=%s\n" \
+    "$(cat /sys/module/max77759_charger/parameters/temp_guard 2>/dev/null)" \
+    "$(cat /sys/module/max77759_charger/parameters/thermal_guard 2>/dev/null)"
+fi

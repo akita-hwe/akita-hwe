@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Akita GNSS codeload (S5300 KEPLER)
+After=akita-modem-online.service systemd-udevd.service
+Requires=akita-modem-online.service
+ConditionPathExists=/usr/local/sbin/gnss-codeload
+ConditionPathExists=/usr/lib/firmware/kepler.bin
+ConditionPathExists=/dev/gnss_boot
+Before=akita-gnss.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gnss-codeload --firmware /usr/lib/firmware/kepler.bin --boot-dev /dev/gnss_boot --cp-dev /dev/umts_boot0 --cp-wait 60 --vendor-cpif
+RemainAfterExit=yes
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

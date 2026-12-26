@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+# The kernel source this kit builds against.
+#
+# URL                                                   REF                  COMMIT
+# URL REF COMMIT. A commit pins the build to exact bytes; use that for a
+# release. A "-" follows REF instead, which is convenient for your own fork's
+# moving main, at the cost of reproducibility. tools/fetch-kernel refuses a
+# pinned ref whose commit moved.
+#
+# 2026-12-23: follows the akita-hwe fork's main: the AK3B display PR #330,
+# zuma AoC PR #313 and zuma-akita-audio.dtsi (279d2d082573), the S5300
+# modem link and CPIF nodes (7614a2c5b6a3), and the S2MPG15 sensor rails
+# for akita (804df66faba0).
+#
+# 2026-12-25: main is now at 574f9966ea23, adding on top of the above the
+# camera bring-up (S2MPG15 GPIOs 2f0203f36, zuma camera clocks/USI1-3
+# 6d89d2571, akita camera power/I2C 1d8cc0dfb, camera receiver path
+# 421ba57c8, RT6160 GPIO enable 2823ac480, PMU camera PHY isolation
+# c5aa693cf, IMX787 rear main camera 7d2bbe3a1, IMX787 pixel-rate fix
+# 0296d5523, OKSOKO autofocus 232041f9d, IMX787 full-size 30 fps
+# b4319d4ee), the AK3B LHBM panel support (797236da8), goodix-fp stock
+# compatible (9f8c851c4), fuel-gauge 99%-until-Full (e95963b13), MAX77759
+# charger thermal guard/termination (7740f0bb1), akita fingerprint DT
+# (061a99c42), ST54L NFC DT (92e725d1f) and USB-C PD/charge-limit DT
+# (574f9966e).
+https://github.com/akita-hwe/linux.git main -

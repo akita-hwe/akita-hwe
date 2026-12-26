@@ -1,0 +1,265 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Install the Pixel 8a (akita) hardware support into any Linux root:
+#
+#   tools/install-device-support [--root DIR] [--cc CC] [--no-enable]
+#                                [--no-firstboot] [--dry-run]
+#
+# It copies plain files only, from userspace/: udev rules, systemd units and
+# drop-ins, systemd-networkd's USB gadget link, modprobe blacklists,
+# NetworkManager and GeoClue drop-ins, the USB replug rescue, the Bluetooth
+# address helper, reboot-to, akita-nfc, akita-sensor-proxy/akita-usf/akita-gyro
+# and the first-boot unit. There is no package manager, no
+# pacman repository, no desktop and no bootloader write in it, so it works
+# the same on Arch Linux ARM, Fedora or a root you assembled yourself.
+#
+#   --root DIR       install into a mounted root instead of / (default /)
+#   --cc CC          the compiler for reboot-to and akita-nfc (default
+#                    aarch64-linux-gnu-gcc, else cc on an aarch64 host;
+#                    static linking is required)
+#   --owner-image SRC  also provision the owner's Private Google files from
+#                    their factory zip/vendor.img (runs provision-owner-data:
+#                    owner firmware + AoC sensor registry; never shipped)
+#   --no-enable      copy the units but do not enable the ones that start at
+#                    boot (a live system applies the change on its next boot)
+#   --no-firstboot   skip the distribution-neutral first-boot unit
+#   --dry-run        print what would be copied, change nothing
+#
+# It never touches slot flags, userdata, the radio or any bootloader
+# partition. It installs the charger modprobe policy (the driver itself does
+# the PMIC programming, with the battery node limits and temperature guard);
+# the gauge model comes from the owner's factory image in the boot DTB. It
+# warns about missing runtime tools (i2c-tools for the USB rescue, bluez for
+# the Bluetooth address) and leaves them to the distribution.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=lib/common.sh
+source "$HERE/tools/lib/common.sh"
+
+root=/
+cc=${CC:-}
+enable=1 firstboot=1 dry=0
+owner_image=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --root) root=${2:?--root needs a directory}; shift ;;
+    --cc) cc=${2:?--cc needs a compiler}; shift ;;
+    --no-enable) enable=0 ;;
+    --no-firstboot) firstboot=0 ;;
+    --owner-image) owner_image=${2:?--owner-image needs a file}; shift ;;
+    --dry-run) dry=1 ;;
+    -h|--help) source "$HERE/tools/lib/usage.sh"; usage_from_header "$0"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+  shift
+done
+if [[ -n $owner_image ]]; then
+  [ -f "$owner_image" ] || die "no owner image: $owner_image"
+  owner_image=$(readlink -f "$owner_image")
+fi
+if [ -z "$cc" ]; then
+  if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    cc=aarch64-linux-gnu-gcc
+  elif [ "$(uname -m)" = aarch64 ]; then
+    cc=cc
+  else
+    die "no aarch64 compiler: install a cross gcc, or pass --cc"
+  fi
+fi
+[ -d "$root" ] || die "no such root: $root"
+root=$(cd -- "$root" && pwd -P)
+[ -d "$root/etc" ] || die "$root has no /etc; is it a Linux root?"
+load_device "$HERE/device.conf"
+distro="unknown"
+[ -r "$root/etc/os-release" ] && distro=$(. "$root/etc/os-release"; printf '%s' "${PRETTY_NAME:-${ID:-unknown}}")
+
+install_file() { # SRC DEST MODE
+  local src=$1 dest=$2 mode=$3
+  [ -f "$src" ] || die "missing $src"
+  if ((dry)); then printf '    install -Dm%s %s %s\n' "$mode" "${src#"$HERE"/}" "${dest#"$root"}"
+  else install -Dm"$mode" "$src" "$dest"; fi
+}
+install_unit() { # SRC
+  install_file "$1" "$root/usr/lib/systemd/system/${1##*/}" 644
+}
+install_dropin() { # SRC SUBDIR
+  install_file "$1" "$root/usr/lib/systemd/$2/${1##*/}" 644
+}
+
+[ "$(uname -m)" = aarch64 ] || [ "$(basename -- "$cc")" = aarch64-linux-gnu-gcc ] ||
+  warn "cross compiler not named aarch64-linux-gnu-gcc; reboot-to must still be aarch64"
+
+say "Installing ${D[NAME]:-${D[CODENAME]}} support into $root ($distro)"
+for f in "$HERE"/userspace/udev/rules.d/*.rules; do
+  install_file "$f" "$root/usr/lib/udev/rules.d/${f##*/}" 644
+done
+if [ -d "$HERE/userspace/systemd/system/ModemManager.service.d" ]; then
+  for f in "$HERE"/userspace/systemd/system/ModemManager.service.d/*.conf; do
+    install_file "$f" "$root/etc/systemd/system/ModemManager.service.d/${f##*/}" 644
+  done
+fi
+for f in "$HERE"/userspace/systemd/system/*.service; do
+  case ${f##*/} in
+    akita-firstboot.service) ((firstboot)) || continue ;;
+  esac
+  install_unit "$f"
+done
+for f in "$HERE"/userspace/systemd/logind.conf.d/*.conf; do
+  install_dropin "$f" logind.conf.d
+done
+for f in "$HERE"/userspace/systemd/sleep.conf.d/*.conf; do
+  install_dropin "$f" sleep.conf.d
+done
+for f in "$HERE"/userspace/systemd/network/*.network; do
+  install_dropin "$f" network
+done
+for f in "$HERE"/userspace/modprobe.d/*.conf; do
+  install_file "$f" "$root/usr/lib/modprobe.d/${f##*/}" 644
+done
+for f in "$HERE"/userspace/dbus/*.conf; do
+  install_file "$f" "$root/etc/dbus-1/system.d/${f##*/}" 644
+done
+for f in "$HERE"/userspace/lib/akita-sensors/*; do
+  install_file "$f" "$root/usr/lib/akita-sensors/${f##*/}" 644
+done
+for f in "$HERE"/userspace/alsa/ucm2/conf.d/aoc-snd-card/*.conf; do
+  install_file "$f" "$root/usr/share/alsa/ucm2/conf.d/aoc-snd-card/${f##*/}" 644
+done
+install_file "$HERE/userspace/alsa/ucm2/Google/akita/HiFi.conf" \
+  "$root/usr/share/alsa/ucm2/Google/akita/HiFi.conf" 644
+install_file "$HERE/userspace/wireplumber/wireplumber.conf.d/55-akita-aoc.conf" \
+  "$root/usr/share/wireplumber/wireplumber.conf.d/55-akita-aoc.conf" 644
+for f in "$HERE"/userspace/NetworkManager/conf.d/*.conf; do
+  install_file "$f" "$root/etc/NetworkManager/conf.d/${f##*/}" 644
+done
+for f in "$HERE"/userspace/geoclue/conf.d/*.conf; do
+  install_file "$f" "$root/etc/geoclue/conf.d/${f##*/}" 644
+done
+if [ -f "$root/usr/lib/systemd/system/geoclue.service" ]; then
+  for f in "$HERE"/userspace/systemd/system/geoclue.service.d/*.conf; do
+    install_file "$f" "$root/etc/systemd/system/geoclue.service.d/${f##*/}" 644
+  done
+fi
+install_file "$HERE/userspace/bin/akita-usb-rescue" "$root/usr/bin/akita-usb-rescue" 755
+install_file "$HERE/userspace/bin/akita-bt-addr" "$root/usr/bin/akita-bt-addr" 755
+install_file "$HERE/userspace/bin/akita-display-start" "$root/usr/bin/akita-display-start" 755
+install_file "$HERE/userspace/bin/akita-aoc-start" "$root/usr/bin/akita-aoc-start" 755
+install_file "$HERE/userspace/bin/akita-sensor-proxy" "$root/usr/bin/akita-sensor-proxy" 755
+install_file "$HERE/userspace/bin/akita-usf" "$root/usr/bin/akita-usf" 755
+install_file "$HERE/userspace/bin/akita-gyro" "$root/usr/bin/akita-gyro" 755
+install_file "$HERE/userspace/bin/akita-modem-cdt" "$root/usr/bin/akita-modem-cdt" 755
+install_file "$HERE/userspace/bin/akita-modem-clat" "$root/usr/bin/akita-modem-clat" 755
+install_file "$HERE/userspace/libexec/akita-modem-clat-probe.py" "$root/usr/libexec/akita-modem-clat-probe.py" 755
+if ((firstboot)); then
+  install_file "$HERE/userspace/libexec/akita-firstboot" "$root/usr/libexec/akita-firstboot" 755
+fi
+install_file "$HERE/device.conf" "$root/usr/share/akita/device.conf" 644
+install_file "$HERE/LICENSE" "$root/usr/share/licenses/akita/LICENSE" 644
+install_file "$HERE/NOTICE" "$root/usr/share/licenses/akita/NOTICE" 644
+
+say "Building reboot-to for aarch64"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+if ((dry)); then
+  printf '    %s -O2 -Wall -Wextra -static -o <tmp>/reboot-to userspace/bin/reboot-to.c\n' "$cc"
+  printf '    %s -O2 -Wall -Wextra -static -o <tmp>/akita-nfc userspace/bin/akita-nfc.c\n' "$cc"
+else
+  "$cc" -O2 -Wall -Wextra -static -o "$tmp/reboot-to" "$HERE/userspace/bin/reboot-to.c" ||
+    die "reboot-to failed to build with $cc (a static aarch64 libc is required)"
+  install -Dm755 "$tmp/reboot-to" "$root/usr/bin/reboot-to"
+  [ "$(od -An -tx1 -N4 "$root/usr/bin/reboot-to" | tr -d ' \n')" = 7f454c46 ] ||
+    die "reboot-to is not an ELF binary"
+  "$cc" -O2 -Wall -Wextra -static -o "$tmp/akita-nfc" "$HERE/userspace/bin/akita-nfc.c" ||
+    die "akita-nfc failed to build with $cc"
+  install -Dm755 "$tmp/akita-nfc" "$root/usr/bin/akita-nfc"
+  [ "$(od -An -tx1 -N4 "$root/usr/bin/akita-nfc" | tr -d ' \n')" = 7f454c46 ] ||
+    die "akita-nfc is not an ELF binary"
+fi
+
+if [ -f "$root/usr/lib/akita-vendor/akita-vendor-chroot" ] && {
+     [ ! -x "$root/usr/local/sbin/exynos-modem" ] ||
+     [ ! -d "$root/usr/share/samsung-sit/uecapconfig" ]; }; then
+  warn "modem OEM/GEMS channels are not provisioned: install exynos-modem (built from source) at /usr/local/sbin/exynos-modem and extract the owner's uecapconfig to /usr/share/samsung-sit/uecapconfig; unanswered GEMS requests make the CP drop mobile data (docs/MODEM.md)"
+fi
+
+gnss_provisioned=0
+if [ -x "$root/usr/local/sbin/gnss-codeload" ] &&
+   [ -x "$root/usr/local/sbin/kepler-gnssd" ] &&
+   [ -f "$root/usr/lib/firmware/kepler.bin" ] &&
+   [ -f "$root/etc/kepler-gnssd/session-prologue.bin" ]; then
+  gnss_provisioned=1
+else
+  warn "GNSS is not provisioned: install kepler.bin, session-prologue.bin, gnss-codeload and kepler-gnssd privately on the root (docs/GNSS.md)"
+fi
+
+if ((enable)) && [ -d "$root/usr/lib/systemd/system" ]; then
+  wants=$root/etc/systemd/system/multi-user.target.wants
+  if ((dry)); then
+    echo "    enable akita-usb-rescue.service"
+    echo "    enable akita-display.service"
+    echo "    enable akita-aoc.service"
+    echo "    enable akita-sensor-proxy.service"
+    ((firstboot)) && echo "    enable akita-firstboot.service"
+    [ -f "$root/usr/lib/systemd/system/neard.service" ] && echo "    enable neard.service"
+    [ -f "$root/usr/lib/akita-vendor/akita-vendor-chroot" ] && echo "    enable akita-modem.service akita-modem-online.service"
+    if [ -f "$root/usr/lib/akita-vendor/akita-vendor-chroot" ] &&
+       [ -x "$root/usr/local/sbin/exynos-modem" ] &&
+       [ -d "$root/usr/share/samsung-sit/uecapconfig" ]; then
+      echo "    enable akita-modem-oem.service"
+    fi
+    [ -f "$root/usr/sbin/clatd" ] && [ -f "$root/usr/sbin/tayga" ] && echo "    enable akita-modem-clat.service"
+    ((gnss_provisioned)) && echo "    enable akita-gnss-codeload.service akita-gnss.service"
+    [ -f "$root/usr/lib/systemd/system/ModemManager.service" ] && echo "    enable ModemManager.service"
+    echo "    create /etc/akita/sensors/registry"
+  else
+    install -d -m 755 "$wants"
+    ln -sfn /usr/lib/systemd/system/akita-usb-rescue.service "$wants/akita-usb-rescue.service"
+    ln -sfn /usr/lib/systemd/system/akita-display.service "$wants/akita-display.service"
+    ln -sfn /usr/lib/systemd/system/akita-aoc.service "$wants/akita-aoc.service"
+    ln -sfn /usr/lib/systemd/system/akita-sensor-proxy.service "$wants/akita-sensor-proxy.service"
+    if ((firstboot)); then
+      ln -sfn /usr/lib/systemd/system/akita-firstboot.service "$wants/akita-firstboot.service"
+    fi
+    if [ -f "$root/usr/lib/systemd/system/neard.service" ]; then
+      ln -sfn /usr/lib/systemd/system/neard.service "$wants/neard.service"
+    fi
+    if [ -f "$root/usr/lib/akita-vendor/akita-vendor-chroot" ]; then
+      ln -sfn /usr/lib/systemd/system/akita-modem.service "$wants/akita-modem.service"
+      ln -sfn /usr/lib/systemd/system/akita-modem-online.service "$wants/akita-modem-online.service"
+      if [ -x "$root/usr/local/sbin/exynos-modem" ] &&
+         [ -d "$root/usr/share/samsung-sit/uecapconfig" ]; then
+        ln -sfn /usr/lib/systemd/system/akita-modem-oem.service "$wants/akita-modem-oem.service"
+      fi
+    fi
+    if [ -f "$root/usr/sbin/clatd" ] && [ -f "$root/usr/sbin/tayga" ]; then
+      ln -sfn /usr/lib/systemd/system/akita-modem-clat.service "$wants/akita-modem-clat.service"
+    fi
+    if ((gnss_provisioned)); then
+      ln -sfn /usr/lib/systemd/system/akita-gnss-codeload.service "$wants/akita-gnss-codeload.service"
+      ln -sfn /usr/lib/systemd/system/akita-gnss.service "$wants/akita-gnss.service"
+    fi
+    if [ -f "$root/usr/lib/systemd/system/ModemManager.service" ]; then
+      ln -sfn /usr/lib/systemd/system/ModemManager.service "$wants/ModemManager.service"
+      ln -sfn /usr/lib/systemd/system/ModemManager.service "$root/etc/systemd/system/dbus-org.freedesktop.ModemManager1.service"
+    fi
+    install -d -m 755 "$root/etc/akita/sensors/registry"
+  fi
+elif ((enable)); then
+  warn "$root has no systemd units directory; units copied but not enabled"
+fi
+
+if [[ -n $owner_image ]]; then
+  if ((dry)); then
+    echo "    provision-owner-data --root $root $owner_image"
+  else
+    "$HERE/tools/provision-owner-data" --root "$root" "$owner_image"
+  fi
+fi
+
+if ((!dry)); then
+  say "Installed. Nothing starts until the next boot."
+  note "The USB rescue needs i2c-tools; the Bluetooth helper needs bluez (btmgmt)."
+  note "The first-boot unit runs only when /etc/akita/firstboot.conf exists."
+else
+  say "Dry run: nothing was changed."
+fi

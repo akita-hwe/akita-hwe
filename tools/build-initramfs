@@ -1,0 +1,222 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Build the Pixel 8a initramfs: an Alpine minirootfs with dropbear, e2fsprogs
+# and reboot-to, the shared init, and the board's storage-guard allowlist.
+# The result boots whatever Linux is on userdata: it does not care which
+# distribution that is.
+#
+#   tools/build-initramfs [--kernel-out DIR] [--out FILE] [--release]
+#                         [--ssh-key FILE] [--cc CC] [--nfsroot HOST:/PATH]
+#                         [--alpine-version V]
+#
+#   --kernel-out DIR   where modules-<release>.tar.zst lives; its initramfs
+#                      goes there by default (default $KERNEL_OUT, else
+#                      <repo>/out/kernel)
+#   --out FILE         the output (default <kernel-out>/initramfs.cpio.lz4)
+#   --release          no host SSH keys and no dropbear host keys: a rescue
+#                      image only the owner's key opens gets one from the
+#                      root image instead (tools/build-rootfs --ssh-key)
+#   --ssh-key FILE     add this public key (repeatable)
+#   --cc CC            compiler for reboot-to (default aarch64-linux-gnu-gcc,
+#                      else cc on an aarch64 host)
+#   --nfsroot SPEC     enable the NFS-root bring-up path (HOST:/PATH)
+#   --alpine-version V Alpine release (default 3.24.2, pinned below)
+#
+# Needs curl, tar, cpio, lz4 and an aarch64 compiler with a static libc.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source "$HERE/tools/lib/common.sh"
+load_device "$HERE/device.conf"
+
+kout=${KERNEL_OUT:-$HERE/out/kernel}
+out=""
+release=0 nfsroot=""
+ver=3.24.2
+cc=${CC:-}
+keys=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --kernel-out) kout=${2:?--kernel-out needs a directory}; shift ;;
+    --out) out=${2:?--out needs a file}; shift ;;
+    --release) release=1 ;;
+    --ssh-key) keys+=("${2:?--ssh-key needs a file}"); shift ;;
+    --cc) cc=${2:?--cc needs a compiler}; shift ;;
+    --nfsroot) nfsroot=${2:?--nfsroot needs HOST:/PATH}; shift ;;
+    --alpine-version) ver=${2:?--alpine-version needs a version}; shift ;;
+    -h|--help) source "$HERE/tools/lib/usage.sh"; usage_from_header "$0"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+  shift
+done
+[[ $ver =~ ^3\.[0-9]+(\.[0-9]+)?$ ]] || die "--alpine-version must be a 3.x release"
+[ -d "$kout" ] || die "no kernel build in $kout (run tools/build-kernel)"
+out=${out:-$kout/initramfs.cpio.lz4}
+if [ -z "$nfsroot" ] && [ -n "${AKITA_NFSROOT:-}" ]; then nfsroot=$AKITA_NFSROOT; fi
+if [ -n "$nfsroot" ]; then
+  [[ $nfsroot =~ ^[A-Za-z0-9.-]+:/[A-Za-z0-9._/-]+$ && $nfsroot != *..* && $nfsroot != *//* ]] ||
+    die "--nfsroot must be HOST:/absolute/path"
+fi
+
+# The minirootfs checksum is per release; an unknown one is fetched and its
+# SHA-256 printed rather than trusted silently.
+mini="alpine-minirootfs-$ver-aarch64.tar.gz"
+case $ver in
+  3.24.2) mini_sum=9bf70a7f18ea44094cbb5f70c58f9af129c8214745743db0e68e5502cc2ce773 ;;
+  *) mini_sum="" ;;
+esac
+cache=${AKITA_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/akita}/initramfs/$ver
+mkdir -p "$cache/apks"
+need curl tar cpio lz4 zstd
+
+if [ ! -f "$cache/$mini" ]; then
+  say "Downloading $mini"
+  curl -fsSL -o "$cache/$mini.part" "https://dl-cdn.alpinelinux.org/alpine/v${ver%.*}/releases/aarch64/$mini" ||
+    die "could not download $mini"
+  got=$(sha256sum <"$cache/$mini.part" | cut -d' ' -f1)
+  if [ -n "$mini_sum" ]; then
+    [ "$got" = "$mini_sum" ] || { rm -f "$cache/$mini.part"; die "$mini does not match its pinned SHA-256"; }
+  else
+    warn "no pinned checksum for Alpine $ver; downloaded SHA-256 is $got"
+  fi
+  mv "$cache/$mini.part" "$cache/$mini"
+fi
+if [ -n "$mini_sum" ]; then
+  [ "$(sha256sum <"$cache/$mini" | cut -d' ' -f1)" = "$mini_sum" ] ||
+    die "cached $cache/$mini does not match its pinned SHA-256; remove it"
+fi
+
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+tar -xzf "$cache/$mini" -C "$stage"
+
+apks=$(python3 -I "$HERE/tools/lib/alpine-fetch.py" "$ver" "$cache/apks" \
+  dropbear e2fsprogs e2fsprogs-extra fbkeyboard) ||
+  die "alpine-fetch.py failed for the initramfs packages"
+for apk in $apks; do
+  err=$(tar -xzf "$apk" -C "$stage" --exclude='.PKGINFO' --exclude='.SIGN.*' --exclude='.*.sh' 2>&1) ||
+    die "could not unpack $apk: $err"
+done
+# fbkeyboard only needs DejaVuSans.ttf; drop the rest of the font family and
+# docs to keep the initramfs small.
+if [ -d "$stage/usr/share/fonts/dejavu" ]; then
+  find "$stage/usr/share/fonts/dejavu" -type f ! -name DejaVuSans.ttf -delete
+fi
+rm -rf "$stage/usr/share/doc" "$stage/usr/share/man" "$stage/usr/share/fonts/encodings" \
+  "$stage/usr/share/fontconfig" "$stage/etc/fonts" 2>/dev/null || true
+if [ -n "${D[USB_SWITCH]:-}" ]; then
+  apks=$(python3 -I "$HERE/tools/lib/alpine-fetch.py" "$ver" "$cache/apks" i2c-tools) ||
+    die "alpine-fetch.py failed for i2c-tools"
+  i2c=$(mktemp -d)
+  for apk in $apks; do
+    err=$(tar -xzf "$apk" -C "$i2c" --exclude='.PKGINFO' --exclude='.SIGN.*' --exclude='.*.sh' 2>&1) ||
+      die "could not unpack $apk: $err"
+  done
+  install -Dm755 "$i2c/usr/sbin/i2cget" "$stage/usr/sbin/i2cget"
+  install -Dm755 "$i2c/usr/sbin/i2cset" "$stage/usr/sbin/i2cset"
+  cp -a "$i2c"/usr/lib/libi2c.so.0* "$stage/usr/lib/"
+  rm -rf "$i2c"
+fi
+for f in sbin/e2fsck usr/sbin/resize2fs usr/sbin/dumpe2fs; do
+  [ -x "$stage/$f" ] || die "the initramfs has no /$f"
+done
+
+install -m 755 "$HERE/initramfs/init" "$stage/init"
+install -m 755 "$HERE/initramfs/akita-screen-shell" "$stage/usr/bin/akita-screen-shell"
+install -m 755 "$HERE/initramfs/akita-charger" "$stage/usr/bin/akita-charger"
+install -m 755 "$HERE/initramfs/akita-pd" "$stage/usr/bin/akita-pd"
+install -m 755 "$HERE/initramfs/bt" "$stage/usr/bin/bt"
+
+# Touchscreen (Goodix Berlin SPI), uinput and the MAX77759 charger/gauge
+# modules, taken from the same kernel build as the boot image.
+rel=$(cat "$kout/include/config/kernel.release" 2>/dev/null) ||
+  die "no kernel release in $kout"
+mods=$kout/modules-$rel.tar.zst
+[ -f "$mods" ] || die "no $mods (run tools/build-kernel without --no-modules)"
+mkdir -p "$stage/lib/modules/akita"
+extract_mod() {
+  local path=$1 strip=$2
+  zstd -dc "$mods" | tar -C "$stage/lib/modules/akita" -xf - \
+    --strip-components="$strip" "$rel/kernel/$path" ||
+    die "could not extract $path from $mods"
+}
+extract_mod drivers/input/touchscreen/goodix_berlin_core.ko 5
+extract_mod drivers/input/touchscreen/goodix_berlin_spi.ko 5
+extract_mod drivers/input/misc/uinput.ko 5
+extract_mod drivers/mfd/max77759.ko 4
+extract_mod drivers/gpio/gpio-max77759.ko 4
+extract_mod drivers/power/supply/max17042_battery.ko 5
+extract_mod drivers/power/supply/max77759_charger.ko 5
+extract_mod drivers/usb/typec/tcpm/tcpm.ko 6
+extract_mod drivers/usb/typec/tcpm/tcpci.ko 6
+extract_mod drivers/usb/typec/tcpm/tcpci_maxim.ko 6
+extract_mod drivers/thermal/samsung/gs101_acpm_tmu.ko 5
+
+# The board's values, in the files the init reads.
+etc=$stage/etc
+mkdir -p "$etc"
+[ -z "${D[COMPATIBLE]:-}" ] || printf '%s\n' "${D[COMPATIBLE]}" >"$etc/akita-compatible"
+if [ -n "${D[SIMPLEFB_TRIG_CON]:-}" ]; then
+  rest=${D[SIMPLEFB_TRIG_CON]} pairs=()
+  while [ -n "$rest" ]; do
+    [[ $rest =~ ^(0x[0-9a-fA-F]+)[[:space:]]+(0x[0-9a-fA-F]+)[[:space:]]*(.*)$ ]] ||
+      die "SIMPLEFB_TRIG_CON must be \"0xADDR 0xVALUE\" pairs"
+    pairs+=("${BASH_REMATCH[1]} ${BASH_REMATCH[2]}")
+    rest=${BASH_REMATCH[3]}
+  done
+  printf '%s\n' "${pairs[@]}" >"$etc/akita-simplefb-trig"
+fi
+printf '%s\n' "${D[UFS_RW]:?device.conf has no UFS_RW}" >"$etc/akita-ufs-rw"
+printf 'running\n' >"$etc/akita-ufs-rw-slot"
+[ -z "${D[UFS_RW_LUNS]:-}" ] || printf '%s\n' "${D[UFS_RW_LUNS]}" >"$etc/akita-ufs-rw-luns"
+[ -z "${D[CODENAME]:-}" ] || printf '%s\n' "${D[CODENAME]}" >"$etc/akita-codename"
+[ -z "${D[NAME]:-}" ] || printf '%s\n' "${D[NAME]}" >"$etc/akita-name"
+[ -z "${D[USB_PRODUCT]:-${D[NAME]:-}}" ] || printf '%s\n' "${D[USB_PRODUCT]:-${D[NAME]}}" >"$etc/akita-usb-product"
+[ -z "${D[USB_MANUFACTURER]:-${D[NAME]:-}}" ] || printf '%s\n' "${D[USB_MANUFACTURER]:-${D[NAME]}}" >"$etc/akita-usb-manufacturer"
+[ -z "${D[ROOT_LABEL]:-}" ] || printf '%s\n' "${D[ROOT_LABEL]}" >"$etc/akita-grow-label"
+[ -z "${D[INITRAMFS_ROOT_LABEL]:-}" ] || printf '%s\n' "${D[INITRAMFS_ROOT_LABEL]}" >"$etc/akita-root-label"
+[ -z "${D[INITRAMFS_ROOT_MODE]:-}" ] || printf '%s\n' "${D[INITRAMFS_ROOT_MODE]}" >"$etc/akita-root-mode"
+[ -z "${D[INITRAMFS_USB_RECOVERY]:-}" ] || printf '%s\n' "${D[INITRAMFS_USB_RECOVERY]}" >"$etc/akita-usb-recovery"
+[ -z "$nfsroot" ] || printf '%s\n' "$nfsroot" >"$etc/akita-nfsroot"
+
+# reboot-to: the initramfs's rescue shell uses it to reboot into a reason the
+# bootloader understands. It must be aarch64 and static.
+if [ -z "$cc" ]; then
+  if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then cc=aarch64-linux-gnu-gcc
+  elif [ "$(uname -m)" = aarch64 ]; then cc=cc
+  else die "no aarch64 compiler: install a cross gcc, or pass --cc"; fi
+fi
+mkdir -p "$stage/usr/local/bin"
+"$cc" -O2 -Wall -Wextra -static -o "$stage/usr/bin/reboot-to" "$HERE/userspace/bin/reboot-to.c" ||
+  die "reboot-to failed to build with $cc (a static aarch64 libc is required)"
+machine=$(od -An -tu2 -j18 -N2 "$stage/usr/bin/reboot-to" | tr -d ' ')
+[ "$machine" = 183 ] || die "reboot-to is not an aarch64 binary (e_machine $machine, want 183)"
+
+# devmem: the init writes the panel trigger with it (SIMPLEFB_TRIG_CON). A
+# freestanding binary avoids a libc in the initramfs.
+"$cc" -nostdlib -static -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -O2 \
+  -o "$stage/usr/local/bin/devmem" "$HERE/tools/devmem-freestanding.c" ||
+  die "devmem failed to build with $cc"
+machine=$(od -An -tu2 -j18 -N2 "$stage/usr/local/bin/devmem" | tr -d ' ')
+[ "$machine" = 183 ] || die "devmem is not an aarch64 binary (e_machine $machine, want 183)"
+
+rm -rf "$stage/root/.ssh"
+if ((!release)); then
+  mkdir -p "$stage/root/.ssh"
+  if [ ${#keys[@]} -eq 0 ]; then
+    for f in "$HOME"/.ssh/*.pub; do [ -f "$f" ] && keys+=("$f"); done
+  fi
+  [ ${#keys[@]} -gt 0 ] || warn "no SSH public keys; the rescue shell will have none"
+  : >"$stage/root/.ssh/authorized_keys"
+  for f in "${keys[@]}"; do cat "$f" >>"$stage/root/.ssh/authorized_keys"; done
+  chmod 700 "$stage/root/.ssh" "$stage/root/.ssh/authorized_keys" 2>/dev/null || true
+  chmod 600 "$stage/root/.ssh/authorized_keys"
+else
+  rm -f "$stage"/etc/dropbear/dropbear_*_host_key 2>/dev/null || true
+fi
+
+source "$HERE/tools/lib/initramfs-pack.sh"
+mkdir -p "$(dirname -- "$out")"
+umask 022
+initramfs_pack "$stage" "$out" || die "packing the initramfs failed"
+say "Initramfs: $out"
+ls -lh "$out"

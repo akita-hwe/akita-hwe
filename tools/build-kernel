@@ -1,0 +1,99 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Build a Pixel 8a (akita) kernel: arm64 defconfig, the kit's option
+# fragments, Image, dtbs and a modules-<release>.tar.zst for the root image.
+#
+#   tools/build-kernel [--kernel-dir DIR] [--out DIR] [--jobs N]
+#                      [--llvm 1|0] [--ccache 1|0] [--no-modules]
+#
+# The kernel tree must carry akita's device tree (exynos/google/zuma-akita.dtb)
+# and its drivers. Use a tree that has them; the kit does not patch a kernel.
+#   --kernel-dir DIR   the kernel source (default $KERNEL_DIR, else
+#                      <repo>/work/kernel-src, filled by tools/fetch-kernel)
+#   --out DIR          the build directory (default $KERNEL_OUT, else
+#                      <repo>/out/kernel)
+#   --jobs N           make -j (default: nproc)
+#   --llvm 1|0         LLVM=1 (default) or a cross gcc (LLVM=0)
+#   --ccache 1|0       wrap the compiler in ccache (default: auto)
+#   --no-modules       build the kernel and dtbs only (no modules tarball)
+#
+# Output: $OUT/include/config/kernel.release, $OUT/arch/arm64/boot/Image,
+# $OUT/modules-<release>.tar.zst. The rootfs builder reads the tarball; the
+# boot image builder reads Image and the device tree.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source "$HERE/tools/lib/common.sh"
+load_device "$HERE/device.conf"
+
+kdir=${KERNEL_DIR:-$HERE/work/kernel-src}
+out=${KERNEL_OUT:-$HERE/out/kernel}
+jobs=$(nproc 2>/dev/null || echo 4)
+llvm=1 ccache=auto modules=1
+while [ $# -gt 0 ]; do
+  case $1 in
+    --kernel-dir) kdir=${2:?--kernel-dir needs a directory}; shift ;;
+    --out) out=${2:?--out needs a directory}; shift ;;
+    --jobs) jobs=${2:?--jobs needs a number}; shift ;;
+    --llvm) llvm=${2:?--llvm needs 1 or 0}; shift ;;
+    --ccache) ccache=${2:?--ccache needs 1 or 0}; shift ;;
+    --no-modules) modules=0 ;;
+    -h|--help) source "$HERE/tools/lib/usage.sh"; usage_from_header "$0"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+  shift
+done
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive number"
+case $llvm in
+  1) makeopts=(LLVM=1); cc=clang; hostcc=clang ;;
+  0) makeopts=(CROSS_COMPILE=aarch64-linux-gnu-); cc=aarch64-linux-gnu-gcc; hostcc=gcc ;;
+  *) die "--llvm must be 1 or 0" ;;
+esac
+case $ccache in
+  auto) if command -v ccache >/dev/null 2>&1; then use_ccache=1; else use_ccache=0; fi ;;
+  1) command -v ccache >/dev/null 2>&1 || die "--ccache 1 needs ccache"; use_ccache=1 ;;
+  0) use_ccache=0 ;;
+  *) die "--ccache must be 1 or 0" ;;
+esac
+if ((use_ccache)); then
+  makeopts+=(CC="ccache $cc" HOSTCC="ccache $hostcc")
+fi
+[ -d "$kdir" ] || die "no kernel tree at $kdir (clone one with akita support, or pass --kernel-dir)"
+[ -f "$kdir/scripts/kconfig/merge_config.sh" ] || die "$kdir has no scripts/kconfig/merge_config.sh; is it a kernel tree?"
+mkdir -p "$out"
+kdir=$(cd -- "$kdir" && pwd -P)
+out=$(cd -- "$out" && pwd -P)
+say "Configuring $(basename "$kdir") for akita"
+make -C "$kdir" O="$out" ARCH=arm64 "${makeopts[@]}" defconfig
+"$kdir/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$HERE/config/common.config" "$HERE/config/akita.config"
+make -C "$kdir" O="$out" ARCH=arm64 "${makeopts[@]}" olddefconfig
+
+say "Building Image and dtbs"
+make -C "$kdir" O="$out" ARCH=arm64 "${makeopts[@]}" -j"$jobs" Image dtbs
+rel=$(cat "$out/include/config/kernel.release" 2>/dev/null) ||
+  die "the build did not write include/config/kernel.release"
+say "Kernel release: $rel"
+
+if ((modules)); then
+  say "Building and installing modules"
+  make -C "$kdir" O="$out" ARCH=arm64 "${makeopts[@]}" -j"$jobs" modules
+  rm -rf "$out/modules-staging"
+  make -C "$kdir" O="$out" ARCH=arm64 "${makeopts[@]}" modules_install INSTALL_MOD_PATH="$out/modules-staging"
+  want=$out/modules-staging/lib/modules/$rel
+  [ -d "$want" ] || die "modules_install wrote no $want"
+  # The build and source symlinks point at this machine; they mean nothing on
+  # the phone and some distributions' modprobe warns about them.
+  rm -f "$want/build" "$want/source"
+  # modprobe metadata: the rootfs builder runs depmod too, but a tarball
+  # that already has it is easier to inspect.
+  if command -v depmod >/dev/null 2>&1; then
+    depmod -b "$out/modules-staging" "$rel" || warn "depmod failed; the rootfs builder will run it again"
+  fi
+  say "Packing modules-$rel.tar.zst"
+  tar -C "$out/modules-staging/lib/modules" -cf - "$rel" |
+    zstd -q -T0 -19 -f -o "$out/modules-$rel.tar.zst"
+fi
+[ -f "$out/arch/arm64/boot/Image" ] || die "no $out/arch/arm64/boot/Image"
+[ -f "$out/arch/arm64/boot/dts/${D[DTB]}" ] ||
+  die "no $out/arch/arm64/boot/dts/${D[DTB]}; the tree lacks akita's device tree"
+printf '%s\n' "$rel" >"$out/kernel-release"
+say "Done: $out ($rel)"

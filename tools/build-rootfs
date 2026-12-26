@@ -1,0 +1,236 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Build a flashable Pixel 8a root image from a Linux distribution, with this
+# kit's device support and the kernel's modules already in it:
+#
+#   tools/build-rootfs [--distro alarm|fedora|custom] [--rootfs PATH]
+#                      [--owner-image FILE] [--kernel-out DIR] [--out DIR]
+#                      [--version V] [--hostname NAME] [--label LABEL]
+#                      [--ssh-key FILE] [--tree DIR] [--image-mb N]
+#                      [--no-ssh-keys] [--keep-raw] [--fedora-release N]
+#
+#   --distro alarm     Arch Linux ARM's verified base tarball (default)
+#   --distro fedora    a minimal Fedora root built with dnf --installroot
+#                      in an aarch64 container
+#   --distro custom    a tree or tarball you prepared (--rootfs PATH)
+#   --rootfs PATH      shorthand for --distro custom
+#   --owner-image FILE  the owner's own factory or image zip, or vendor.img:
+#                      provision their private firmware and AoC sensor
+#                      registry into the image (tools/provision-owner-data;
+#                      never shipped in the kit). The phone's factory
+#                      calibration stays on persist and is read live.
+#   --kernel-out DIR   the kernel build with modules-<release>.tar.zst
+#                      (default $KERNEL_OUT, else <repo>/out/kernel)
+#   --out DIR          where the image goes (default <repo>/out/rootfs)
+#   --version V        a label for the image (default: today's date)
+#   --hostname NAME    the phone's host name (default akita)
+#   --label LABEL      the ext4 label (default device.conf's ROOT_LABEL,
+#                      akita-root; the initramfs grows only a root with this
+#                      label)
+#   --ssh-key FILE     a public key for root (repeatable; default
+#                      ~/.ssh/*.pub)
+#   --no-ssh-keys      allow an image with no key (root is locked, so you
+#                      need a console to get in)
+#   --tree DIR         write the assembled root tree instead of an image:
+#                      for an NFS/PC root (tools/root-on-pc). DIR must not
+#                      exist or must be empty.
+#   --image-mb N       make the image N MiB (default: 1.3x its contents + 512)
+#   --keep-raw         keep the uncompressed image
+#   --fedora-release N Fedora release for --distro fedora (default 41)
+#
+# The image is ext4, labelled device.conf's ROOT_LABEL (akita-root) unless
+# --label overrides it. It holds no
+# user, no password and no firstboot answers: root is unlocked by the key you
+# give, and /etc/akita/firstboot.conf (written by tools/flash-slot-b) creates
+# the owner on the first boot. Needs Docker with aarch64 emulation (or an
+# aarch64 host) and the kernel's modules tarball. For --distro alarm the
+# aarch64 emulation installs python-gobject + f2fs-tools and builds neard
+# (with nfctool) into the image automatically.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source "$HERE/tools/lib/common.sh"
+load_device "$HERE/device.conf"
+
+work="" volume="" keysdir=""
+cleanup() {
+  [ -z "$volume" ] || docker volume rm -f "$volume" >/dev/null 2>&1 || true
+  [ -z "$work" ] || rm -rf "$work"
+  [ -z "$keysdir" ] || rm -rf "$keysdir"
+}
+trap cleanup EXIT
+
+kout=${KERNEL_OUT:-$HERE/out/kernel}
+out=${OUT_DIR:-$HERE/out/rootfs}
+distro=alarm
+rootfs_source=""
+owner_image=""
+version=$(date +%Y.%m.%d)
+hostname=akita
+label=${D[ROOT_LABEL]:-akita-root}
+keep=0
+tree=""
+image_mb=""
+fedora_release=${FEDORA_RELEASE:-41}
+allow_no_key=0
+keys=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --distro) distro=${2:?--distro needs a name}; shift ;;
+    --rootfs) distro=custom; rootfs_source=${2:?--rootfs needs a path}; shift ;;
+    --owner-image) owner_image=${2:?--owner-image needs a file}; shift ;;
+    --kernel-out) kout=${2:?--kernel-out needs a directory}; shift ;;
+    --out) out=${2:?--out needs a directory}; shift ;;
+    --version) version=${2:?--version needs a value}; shift ;;
+    --hostname) hostname=${2:?--hostname needs a name}; shift ;;
+    --label) label=${2:?--label needs a value}; shift ;;
+    --ssh-key) keys+=("${2:?--ssh-key needs a file}"); shift ;;
+    --no-ssh-keys) allow_no_key=1 ;;
+    --tree) tree=${2:?--tree needs a directory}; shift ;;
+    --image-mb) image_mb=${2:?--image-mb needs a number}; shift ;;
+    --keep-raw) keep=1 ;;
+    --fedora-release) fedora_release=${2:?--fedora-release needs a number}; shift ;;
+    -h|--help) source "$HERE/tools/lib/usage.sh"; usage_from_header "$0"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+  shift
+done
+case $distro in
+  alarm|fedora|custom) ;;
+  *) die "--distro must be alarm, fedora or custom" ;;
+esac
+[[ $version =~ ^[0-9A-Za-z._-]+$ ]] || die "--version may hold letters, digits, . _ -"
+[[ $hostname =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || die "--hostname must be 1-63 letters, digits or dashes"
+[[ $label =~ ^[A-Za-z0-9._-]{1,16}$ ]] || die "--label must be 1-16 letters, digits, . _ -"
+if [ -n "$image_mb" ]; then
+  [[ $image_mb =~ ^[1-9][0-9]{2,5}$ ]] || die "--image-mb must be a whole number of MiB (at least 100)"
+fi
+if [ -n "$tree" ]; then
+  tree=$(readlink -m "$tree")
+  [ "$tree" != / ] || die "refusing / as a root tree"
+  if [ -e "$tree" ]; then
+    [ -d "$tree" ] && [ -z "$(ls -A "$tree")" ] || die "$tree already exists and is not empty"
+  fi
+  mkdir -p "$(dirname -- "$tree")" || die "cannot create the parent of $tree"
+fi
+[ -d "$kout" ] || die "no kernel build in $kout (run tools/build-kernel)"
+kout=$(cd -- "$kout" && pwd -P)
+rel=$(kernel_release "$kout")
+mods=$kout/modules-$rel.tar.zst
+[ -f "$mods" ] || die "no $mods (run tools/build-kernel without --no-modules)"
+if [ "$distro" = custom ] && [ -z "$rootfs_source" ]; then
+  die "--distro custom needs --rootfs PATH"
+fi
+if [ "$distro" = custom ] && [ ! -e "$rootfs_source" ]; then
+  die "no such rootfs: $rootfs_source"
+fi
+if [ "$distro" = fedora ] && [ -z "$fedora_release" ]; then
+  die "--distro fedora needs a release"
+fi
+if [ -n "$owner_image" ]; then
+  [ -f "$owner_image" ] || die "no owner image: $owner_image"
+  [ -r "$owner_image" ] || die "cannot read owner image: $owner_image"
+  owner_image=$(readlink -f "$owner_image")
+fi
+need docker sha256sum zstd
+# The root image is assembled in an amd64 Debian container. The alarm path
+# runs an aarch64 container to install its runtime packages and build neard;
+# Fedora's tree is built by an aarch64 container too. Both need emulation on
+# an x86_64 host.
+if [ "$distro" != custom ] && [ "$(uname -m)" != aarch64 ]; then
+  if [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] &&
+     ! { [ -e /proc/sys/fs/binfmt_misc/aarch64-linux ] && grep -qx enabled /proc/sys/fs/binfmt_misc/aarch64-linux; }; then
+    die "no aarch64 emulation for the $distro build: install qemu-user-static-binfmt (or run on an aarch64 host)"
+  fi
+fi
+
+# Keys for root in the image. A mounted root has no console, so no key means
+# no way in: refuse unless the caller says so.
+keysdir=$(mktemp -d)
+if [ ${#keys[@]} -eq 0 ] && ((!allow_no_key)); then
+  for f in "$HOME"/.ssh/*.pub; do [ -f "$f" ] && keys+=("$f"); done
+fi
+n=0
+for f in "${keys[@]}"; do
+  [ -f "$f" ] || die "no SSH public key $f"
+  n=$((n + 1))
+  cp "$f" "$keysdir/$n.pub"
+done
+if [ "$n" = 0 ] && ((!allow_no_key)); then
+  die "no SSH public key: add --ssh-key FILE, or accept a locked image with --no-ssh-keys"
+fi
+
+# The distribution tree lives in a Docker volume, so the files in the image
+# keep their real ownership (root:root) whatever the build user is. Adapters
+# fill it; the assembly container copies it.
+mkdir -p "$out"
+out=$(cd -- "$out" && pwd -P)
+work=$(mktemp -d "$out/.build.XXXXXX") || die "cannot create a work directory in $out"
+volume=akita-root-$$
+docker volume create "$volume" >/dev/null || die "cannot create the Docker volume"
+export AKITA_VOLUME="$volume" ROOTFS_SOURCE="$rootfs_source"
+case $distro in
+  alarm)
+    source "$HERE/tools/lib/alarm.sh"
+    source "$HERE/distro/alarm.sh"
+    ;;
+  fedora)
+    export FEDORA_RELEASE=$fedora_release
+    source "$HERE/distro/fedora.sh"
+    ;;
+  custom)
+    source "$HERE/distro/custom.sh"
+    ;;
+esac
+distro_prepare
+
+name=akita-rootfs-$distro-$version-aarch64
+case $(uname -m) in
+  x86_64) platform=linux/amd64 ;;
+  aarch64) platform=linux/arm64 ;;
+  *) die "unsupported build machine architecture $(uname -m)" ;;
+esac
+say "Building $name (kernel $rel)"
+mkdir -p "$work/out"
+owner_mount=()
+owner_env=()
+if [ -n "$owner_image" ]; then
+  owner_mount=(-v "$owner_image:/in/owner.img:ro")
+  owner_env=(-e OWNER_IMAGE=/in/owner.img)
+fi
+docker run --rm --platform "$platform" --security-opt label=disable \
+  -v "$volume:/in/root:ro" -v "$mods:/in/modules.tar.zst:ro" -v "$keysdir:/in/ssh:ro" \
+  "${owner_mount[@]}" \
+  -v "$HERE:/src:ro" -v "$work/out:/out" \
+  -e DEVICE="${D[CODENAME]}" -e DISTRO="$distro" -e REL="$rel" \
+  -e HOSTNAME="$hostname" -e LABEL="$label" -e VERSION="$version" \
+  -e MODULES_SHA256="$(sha256sum <"$mods" | cut -d' ' -f1)" \
+  -e OUT_UID="$(id -u)" -e OUT_GID="$(id -g)" \
+  -e FIRSTBOOT=1 -e SUPPORT=1 -e ALLOW_NO_KEY="$allow_no_key" -e TREE="${tree:+1}" \
+  -e IMAGE_MB="$image_mb" "${owner_env[@]}" \
+  debian:trixie-slim bash /src/distro/assemble
+
+if [ -n "$tree" ]; then
+  say "Placing the root tree in $tree"
+  rm -rf "$tree"
+  mv "$work/out/tree" "$tree"
+  mv "$work/out/MANIFEST" "$tree.MANIFEST"
+  rm -rf "$work" "$keysdir"
+  docker volume rm -f "$volume" >/dev/null 2>&1 || true
+  trap - EXIT
+  say "$tree"
+  echo "Serve it over NFS with tools/root-on-pc, or export it yourself."
+  exit 0
+fi
+say "Compressing"
+mv "$work/out/MANIFEST" "$work/$name.MANIFEST"
+zargs=(-q -19 -T0 -f)
+((keep)) || zargs+=(--rm)
+zstd "${zargs[@]}" "$work/out/root.img" -o "$work/$name.img.zst"
+(cd "$work" && sha256sum "$name.img.zst" >"$name.img.zst.sha256")
+mv "$work/$name.img.zst" "$work/$name.img.zst.sha256" "$work/$name.MANIFEST" "$out/"
+if ((keep)); then mv "$work/out/root.img" "$out/$name.img"; fi
+rm -rf "$work" "$keysdir"
+docker volume rm -f "$volume" >/dev/null 2>&1 || true
+trap - EXIT
+say "$out/$name.img.zst"
+ls -lh "$out/$name".*

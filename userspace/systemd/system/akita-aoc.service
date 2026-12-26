@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Start the Pixel 8a AoC (audio DSP), sound card and speaker amps
+# The firmware load can hang; a failed start cannot be retried in the same
+# boot, so the script writes a marker and this unit stays out of the way.
+ConditionPathExists=/sys/bus/platform/devices/154b0000.aoc
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/akita-aoc-start
+# The script waits 15 s for the services; keep a failed start from becoming
+# a failed boot.
+TimeoutStartSec=60
+SuccessExitStatus=0
+
+[Install]
+WantedBy=multi-user.target

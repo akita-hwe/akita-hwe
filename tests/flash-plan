@@ -1,0 +1,90 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# tools/flash-slot-b against a fake fastboot: the dry run writes nothing, a
+# boot-image write touches only slot B's five images by default, and a root
+# image install writes userdata plus the chosen slot (slot A by default).
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+img=$tmp/images
+mkdir -p "$img" "$tmp/bin"
+truncate -s 67108864 "$img/boot.img"
+truncate -s 8388608 "$img/init_boot.img"
+truncate -s 8388608 "$img/vendor_boot.img"
+truncate -s 67108864 "$img/vendor_kernel_boot.img"
+truncate -s 8388608 "$img/dtbo.img"
+cat >"$tmp/bin/fastboot" <<'EOF'
+#!/bin/bash
+echo "fastboot $*" >>"$LOG"
+if [ "$1" = devices ]; then
+  printf 'SERIAL123\tfastboot\n'
+  exit 0
+fi
+if [ "$1" = -s ]; then shift 2; fi
+if [ "$1" = getvar ]; then
+  case $2 in
+    product) echo 'product: akita' ;;
+    unlocked) echo 'unlocked: yes' ;;
+    current-slot) echo 'current-slot: a' ;;
+    partition-size:boot_a|partition-size:boot_b) echo "$2: 0x4000000" ;;
+    partition-size:init_boot_a|partition-size:init_boot_b) echo "$2: 0x800000" ;;
+    partition-size:vendor_boot_a|partition-size:vendor_boot_b) echo "$2: 0x800000" ;;
+    partition-size:vendor_kernel_boot_a|partition-size:vendor_kernel_boot_b) echo "$2: 0x4000000" ;;
+    partition-size:dtbo_a|partition-size:dtbo_b) echo "$2: 0x800000" ;;
+    *) echo "$2: " ;;
+  esac
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$tmp/bin/fastboot"
+
+LOG=$tmp/log PATH="$tmp/bin:$PATH" \
+  tools/flash-slot-b --images "$img" --dry-run >/dev/null || fail "dry run failed"
+grep -q "fastboot flash" "$tmp/log" && fail "the dry run flashed"
+pass "the dry run writes nothing"
+
+LOG=$tmp/log PATH="$tmp/bin:$PATH" \
+  tools/flash-slot-b --images "$img" --write --yes >/dev/null ||
+  fail "the write failed"
+for p in boot init_boot vendor_boot vendor_kernel_boot dtbo; do
+  grep -q "flash ${p}_b " "$tmp/log" || fail "${p}_b was not flashed"
+done
+grep -qE 'flash (boot|init_boot|vendor_boot|vendor_kernel_boot|dtbo) ' "$tmp/log" &&
+  fail "an unsuffixed partition was flashed"
+[ "$(grep -c 'flash ' "$tmp/log")" = 5 ] || fail "a partition other than slot B's five was flashed"
+pass "only slot B's five images are written"
+
+# A compressed root image is decompressed, checked and flashed to userdata
+# with the selected slot (slot A by default, replacing stock Android).
+if command -v mke2fs >/dev/null && command -v zstd >/dev/null; then
+  mkdir -p "$tmp/roottree/etc"
+  : >"$tmp/roottree/etc/os-release"
+  mke2fs -q -t ext4 -L akita-root -d "$tmp/roottree" "$tmp/root.img" 32M
+  zstd -q "$tmp/root.img" -o "$tmp/root.img.zst"
+  : >"$tmp/log"
+  LOG=$tmp/log PATH="$tmp/bin:$PATH" \
+    tools/flash-slot-b --images "$img" --rootfs "$tmp/root.img.zst" --write --yes >/dev/null ||
+    fail "the rootfs write failed"
+  grep -q 'flash userdata ' "$tmp/log" || fail "userdata was not flashed"
+  for p in boot init_boot vendor_boot vendor_kernel_boot dtbo; do
+    grep -q "flash ${p}_a " "$tmp/log" || fail "${p}_a was not flashed for userdata"
+  done
+  grep -q 'flash .*_b ' "$tmp/log" && fail "the userdata install wrote slot B" || true
+  [ "$(grep -c 'flash ' "$tmp/log")" = 6 ] || fail "the rootfs run wrote something other than slot A and userdata"
+  pass "a compressed root image is written to userdata with slot A by default"
+
+  : >"$tmp/log"
+  LOG=$tmp/log PATH="$tmp/bin:$PATH" \
+    tools/flash-slot-b --images "$img" --rootfs "$tmp/root.img.zst" \
+    --slot b --write --yes >/dev/null || fail "the slot B rootfs write failed"
+  for p in boot init_boot vendor_boot vendor_kernel_boot dtbo; do
+    grep -q "flash ${p}_b " "$tmp/log" || fail "--slot b did not flash ${p}_b"
+  done
+  grep -q 'flash userdata ' "$tmp/log" || fail "--slot b did not flash userdata"
+  [ "$(grep -c 'flash ' "$tmp/log")" = 6 ] || fail "the slot B rootfs run wrote an unexpected partition"
+  pass "--slot b installs the root image on slot B instead"
+fi

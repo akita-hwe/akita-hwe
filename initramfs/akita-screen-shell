@@ -1,0 +1,130 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Start or stop the framebuffer on-screen keyboard in the initramfs.
+# Run over SSH (root@172.16.42.1):
+#
+#   akita-screen-shell          start the touch keyboard on the phone display
+#   akita-screen-shell stop     stop it
+#   akita-screen-shell status   show whether it is running
+#
+# The keyboard draws on /dev/fb0 and injects key events through uinput into
+# the active console (tty1), where the initramfs already runs a root shell.
+set -u
+
+MODDIR=/lib/modules/akita
+FONT=/usr/share/fonts/dejavu/DejaVuSans.ttf
+PIDFILE=/run/akita-fbkeyboard.pid
+LOG=/run/akita-fbkeyboard.log
+
+say() { echo "akita: $*"; }
+
+running_pid() {
+  if [ -s "$PIDFILE" ]; then
+    pid=$(cat "$PIDFILE" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      echo "$pid"
+      return 0
+    fi
+  fi
+  pidof fbkeyboard 2>/dev/null | awk '{print $1}'
+}
+
+stop_keyboard() {
+  pid=$(running_pid)
+  if [ -n "$pid" ]; then
+    kill "$pid" 2>/dev/null
+    sleep 1
+    kill -9 "$pid" 2>/dev/null
+  fi
+  rm -f "$PIDFILE"
+  say "on-screen keyboard stopped"
+}
+
+case "${1:-start}" in
+  stop)
+    stop_keyboard
+    exit 0
+    ;;
+  status)
+    pid=$(running_pid)
+    if [ -n "$pid" ]; then
+      say "on-screen keyboard running (pid $pid)"
+    else
+      say "on-screen keyboard not running"
+    fi
+    exit 0
+    ;;
+  start) ;;
+  *)
+    echo "usage: akita-screen-shell [start|stop|status]" >&2
+    exit 2
+    ;;
+esac
+
+if [ -n "$(running_pid)" ]; then
+  say "on-screen keyboard already running"
+  exit 0
+fi
+
+[ -e /dev/fb0 ] || { say "no /dev/fb0 framebuffer"; exit 1; }
+[ -x /usr/bin/fbkeyboard ] || { say "fbkeyboard is not in this initramfs"; exit 1; }
+[ -f "$FONT" ] || { say "missing font $FONT"; exit 1; }
+
+load_mod() {
+  name=$1
+  grep -q "^$name " /proc/modules 2>/dev/null && return 0
+  [ -f "$MODDIR/$name.ko" ] || return 1
+  insmod "$MODDIR/$name.ko" 2>/dev/null || modprobe "$name" 2>/dev/null
+}
+
+# Touchscreen (Goodix Berlin SPI) and the virtual keyboard input device.
+load_mod goodix_berlin_core || { say "could not load goodix_berlin_core"; exit 1; }
+load_mod goodix_berlin_spi || { say "could not load goodix_berlin_spi"; exit 1; }
+load_mod uinput || { say "could not load uinput"; exit 1; }
+
+# Wait for the touchscreen input node to appear.
+ev=""
+i=0
+while [ "$i" -lt 30 ]; do
+  for d in /sys/class/input/event*; do
+    [ -r "$d/device/name" ] || continue
+    name=$(cat "$d/device/name" 2>/dev/null)
+    case "$name" in
+      *Goodix*|*goodix*|*Touch*|*touch*)
+        ev=/dev/input/${d##*/}
+        break
+        ;;
+    esac
+  done
+  [ -n "$ev" ] && break
+  i=$((i + 1))
+  sleep 1
+done
+if [ -z "$ev" ]; then
+  say "touchscreen input device did not appear"
+  dmesg | grep -iE 'goodix|spi|touch' | tail -10
+  exit 1
+fi
+
+# Also bring up the charger so the phone can be unplugged from the PC and
+# charged from a wall adapter while the initramfs stays up.
+if [ -x /usr/bin/akita-charger ]; then
+  /usr/bin/akita-charger || say "charger did not load (keyboard still starting)"
+fi
+
+# Start in its own session so it survives the SSH command returning.
+setsid fbkeyboard -f "$FONT" -d "$ev" >"$LOG" 2>&1 &
+pid=$!
+echo "$pid" >"$PIDFILE"
+sleep 1
+if ! kill -0 "$pid" 2>/dev/null; then
+  say "fbkeyboard failed to start:"
+  cat "$LOG" 2>/dev/null
+  rm -f "$PIDFILE"
+  exit 1
+fi
+
+# Nudge the console shell so its prompt is redrawn above the keyboard.
+printf '\n' >/dev/tty1 2>/dev/null || true
+say "on-screen keyboard started on the phone display ($ev)"
+say "use the shell on tty1; run 'akita-screen-shell stop' to stop it"

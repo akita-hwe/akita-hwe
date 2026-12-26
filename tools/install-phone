@@ -1,0 +1,312 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Install the kit on the Pixel 8a in one command.
+#
+# The default target is a PC-side root served over NFS, which flashes slot B
+# only and leaves the phone's userdata untouched. Installing a root image on
+# userdata is opt-in: select it with --target userdata or AKITA_TARGET=userdata.
+# A userdata install defaults to slot A (replacing stock Android); pass
+# --slot b (or AKITA_SLOT=b) to install beside Android on slot B.
+#
+#   tools/install-phone [--target nfs|userdata] [--slot a|b]
+#                       [--root-image FILE | --build-rootfs]
+#                       [--build-initramfs] [--build-images]
+#                       [--distro alarm|fedora|custom] [--rootfs PATH]
+#                       [--owner-image FILE] [--ssh-key FILE] [--no-ssh-keys]
+#                       [--fedora-release N] [--image-mb N]
+#                       [--kernel-out DIR] [--images DIR] [--root-out DIR]
+#                       [--mount DIR] [--host-ip IP] [--iface IF]
+#                       [--serial SERIAL] [--write] [--activate] [--reboot]
+#                       [--yes] [--dry-run]
+#
+#   --target nfs        default; build a PC-side root served over NFS and
+#                       flash slot B (default slot) only; userdata is never
+#                       written
+#   --target userdata   opt-in; flash slot A's boot images (default) and a
+#                       root image to userdata (ERASES userdata)
+#   --slot a|b          target slot override (default: userdata -> a,
+#                       nfs -> b); AKITA_SLOT=a|b works the same way
+#   --root-image FILE   an already built root image (.img/.img.zst) to flash
+#                       to userdata (needs --target userdata or
+#                       AKITA_TARGET=userdata); --build-rootfs builds one
+#                       instead
+#   --build-rootfs      build the root with tools/build-rootfs (userdata) or
+#                       tools/root-on-pc build (nfs; also builds the NFS
+#                       initramfs and boot images)
+#   --build-initramfs   userdata target: rebuild the initramfs with no NFS
+#                       root baked in (tools/build-initramfs --release)
+#   --build-images      rebuild the boot images (tools/build-images)
+#   --rootfs PATH       a custom root tree/tarball passed to the builder
+#   --distro NAME       alarm (default), fedora or custom
+#   --owner-image FILE  the owner's factory image/vendor.img for private
+#                       firmware, sensor registry and battery gauge model
+#   --kernel-out DIR    the kernel build (default $KERNEL_OUT or out/kernel)
+#   --images DIR        the boot images (default <kernel-out>/images)
+#   --root-out DIR      where --build-rootfs writes (default $OUT_DIR or
+#                       out/rootfs)
+#   --mount DIR         nfs build: PC mount point (default out/pc-root/mnt)
+#   --host-ip IP        nfs build: PC address on the USB link (default 172.16.42.2)
+#   --iface IF          nfs reboot: the PC's USB network interface
+#   --ssh-key FILE      root SSH public key for the root image (repeatable)
+#   --no-ssh-keys       allow a locked image with no root key (console only)
+#   --fedora-release N  Fedora release (default 41)
+#   --image-mb N        nfs build: PC image size (default 8192)
+#   --serial SERIAL     the phone, if several are in fastboot
+#   --write             flash the phone; without it the flash plan is a dry run
+#   --activate          set the target slot active after flashing
+#   --reboot            reboot after flashing (nfs: also starts the NFS server)
+#   --yes               do not ask to type the codename
+#   --dry-run           print everything and write nothing, including builds
+#
+# Build steps run unless --dry-run is given; the phone is only written with
+# --write. The userdata target refuses an initramfs that still has an NFS
+# root baked in, and the nfs target refuses one that does not. Slot A's stock
+# Android is the way back; read docs/SAFETY.md first.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source "$HERE/tools/lib/common.sh"
+load_device "$HERE/device.conf"
+
+target=${AKITA_TARGET:-nfs}
+slot=${AKITA_SLOT:-}
+kout=${KERNEL_OUT:-$HERE/out/kernel}
+images=""
+root_image=""
+root_out=${OUT_DIR:-$HERE/out/rootfs}
+rootfs_src=""
+distro=alarm
+fedora_release=${FEDORA_RELEASE:-41}
+owner_image=""
+image_mb=""
+mount_dir=""
+host_ip=""
+iface=""
+serial=""
+write=0 activate=0 reboot=0 yes=0 dry=0
+build_rootfs=0 build_initramfs=0 build_images=0
+keys=()
+allow_no_key=0
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --target) target=${2:?--target needs userdata or nfs}; shift ;;
+    --slot) slot=${2:?--slot needs a or b}; shift ;;
+    --root-image) root_image=${2:?--root-image needs a file}; shift ;;
+    --build-rootfs) build_rootfs=1 ;;
+    --build-initramfs) build_initramfs=1 ;;
+    --build-images) build_images=1 ;;
+    --distro) distro=${2:?--distro needs a name}; shift ;;
+    --rootfs) rootfs_src=${2:?--rootfs needs a path}; shift ;;
+    --owner-image) owner_image=${2:?--owner-image needs a file}; shift ;;
+    --ssh-key) keys+=("${2:?--ssh-key needs a file}"); shift ;;
+    --no-ssh-keys) allow_no_key=1 ;;
+    --fedora-release) fedora_release=${2:?--fedora-release needs a number}; shift ;;
+    --image-mb) image_mb=${2:?--image-mb needs a number}; shift ;;
+    --kernel-out) kout=${2:?--kernel-out needs a directory}; shift ;;
+    --images) images=${2:?--images needs a directory}; shift ;;
+    --root-out) root_out=${2:?--root-out needs a directory}; shift ;;
+    --mount) mount_dir=${2:?--mount needs a directory}; shift ;;
+    --host-ip) host_ip=${2:?--host-ip needs an address}; shift ;;
+    --iface) iface=${2:?--iface needs an interface}; shift ;;
+    --serial) serial=${2:?--serial needs a value}; shift ;;
+    --write) write=1 ;;
+    --activate) activate=1 ;;
+    --reboot) reboot=1 ;;
+    --yes) yes=1 ;;
+    --dry-run) dry=1 ;;
+    -h|--help) source "$HERE/tools/lib/usage.sh"; usage_from_header "$0"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+  shift
+done
+((dry)) && write=0
+
+case $target in
+  userdata|nfs) ;;
+  *) die "--target (or AKITA_TARGET) must be nfs or userdata" ;;
+esac
+if [ -z "$slot" ]; then
+  case $target in
+    userdata) slot=a ;;
+    nfs) slot=b ;;
+  esac
+fi
+case $slot in
+  a|b) ;;
+  *) die "--slot (or AKITA_SLOT) must be a or b" ;;
+esac
+case $distro in
+  alarm|fedora|custom) ;;
+  *) die "--distro must be alarm, fedora or custom" ;;
+esac
+[[ $fedora_release =~ ^[0-9]+$ ]] || die "--fedora-release must be a number"
+if [ -n "$image_mb" ]; then
+  [[ $image_mb =~ ^[1-9][0-9]{2,5}$ ]] || die "--image-mb must be a whole number of MiB"
+fi
+[ -z "$images" ] && images=$kout/images
+if [ -n "$owner_image" ]; then
+  [ -f "$owner_image" ] || die "no owner image: $owner_image"
+  [ -r "$owner_image" ] || die "cannot read owner image: $owner_image"
+  owner_image=$(readlink -f "$owner_image")
+fi
+if [ -n "$root_image" ] && ((build_rootfs)); then
+  die "--root-image and --build-rootfs are mutually exclusive"
+fi
+if [ -n "$rootfs_src" ]; then
+  [ -e "$rootfs_src" ] || die "no such rootfs: $rootfs_src"
+  ((build_rootfs)) || die "--rootfs is only used with --build-rootfs"
+fi
+for k in "${keys[@]}"; do [ -f "$k" ] || die "no SSH public key $k"; done
+if [ "$target" = nfs ]; then
+  [ -z "$root_image" ] || die "--root-image is for userdata; the nfs root is built in out/pc-root"
+  ((build_initramfs || build_images)) &&
+    die "--build-initramfs/--build-images are for userdata; nfs --build-rootfs builds the NFS initramfs and images"
+fi
+[ -d "$kout" ] || die "no kernel build in $kout (run tools/build-kernel)"
+
+run() {
+  if ((dry)); then printf '    %q ' "$@"; echo; else "$@"; fi
+}
+
+# Print the NFS root spec baked into an initramfs, or nothing for a normal
+# userdata initramfs. (Empty means a userdata target.)
+initramfs_nfs() {
+  local initrd=$1
+  [ -f "$initrd" ] || return 0
+  command -v lz4 >/dev/null && command -v cpio >/dev/null ||
+    { warn "cannot inspect $initrd without lz4 and cpio"; return 0; }
+  lz4 -dc "$initrd" 2>/dev/null |
+    cpio -i --to-stdout etc/akita-nfsroot 2>/dev/null || true
+}
+
+# Find the newest built root image in a root output directory.
+newest_root_image() {
+  local dir=$1
+  [ -d "$dir" ] || return 0
+  find "$dir" -maxdepth 1 -type f -name 'akita-rootfs-*.img.zst' \
+    -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-
+}
+
+build_rootfs_userdata() {
+  local args=(--distro "$distro" --out "$root_out")
+  [ -z "$owner_image" ] || args+=(--owner-image "$owner_image")
+  [ -z "$rootfs_src" ] || args+=(--rootfs "$rootfs_src")
+  [ -z "$image_mb" ] || args+=(--image-mb "$image_mb")
+  [ "$distro" = fedora ] && args+=(--fedora-release "$fedora_release")
+  for k in "${keys[@]}"; do args+=(--ssh-key "$k"); done
+  ((allow_no_key)) && args+=(--no-ssh-keys)
+  run "$HERE/tools/build-rootfs" "${args[@]}"
+}
+
+build_rootfs_nfs() {
+  local args=(--distro "$distro" --kernel-out "$kout")
+  [ -z "$owner_image" ] || args+=(--owner-image "$owner_image")
+  [ -z "$rootfs_src" ] || args+=(--rootfs "$rootfs_src")
+  [ -z "$image_mb" ] || args+=(--image-mb "$image_mb")
+  [ -z "$mount_dir" ] || args+=(--mount "$mount_dir")
+  [ -z "$host_ip" ] || args+=(--host-ip "$host_ip")
+  [ "$distro" = fedora ] && args+=(--fedora-release "$fedora_release")
+  for k in "${keys[@]}"; do args+=(--ssh-key "$k"); done
+  ((allow_no_key)) && args+=(--no-ssh-keys)
+  run "$HERE/tools/root-on-pc" build "${args[@]}"
+}
+
+if [ "$target" = userdata ]; then
+  ((build_initramfs)) && run "$HERE/tools/build-initramfs" --kernel-out "$kout" --release
+  if ((build_images)); then
+    img_args=(--kernel-out "$kout")
+    [ -z "$owner_image" ] || img_args+=(--owner-image "$owner_image")
+    run "$HERE/tools/build-images" "${img_args[@]}"
+  fi
+  if ((build_rootfs)); then
+    build_rootfs_userdata
+    if ((!dry)); then
+      root_image=$(newest_root_image "$root_out")
+      [ -n "$root_image" ] || die "the rootfs builder wrote no image in $root_out"
+      note "root image: $root_image"
+    fi
+  fi
+  if [ -z "$root_image" ] && ((!build_rootfs)); then
+    die "userdata install needs --root-image FILE or --build-rootfs; to update boot images only without touching userdata, use tools/flash-slot-b --slot $slot --images $images"
+  fi
+  if [ -n "$root_image" ]; then
+    [ -f "$root_image" ] || die "no root image: $root_image"
+  fi
+  # Refuse an NFS-root initramfs: it would try the PC mount instead of userdata.
+  if ((!dry)); then
+    [ -f "$kout/initramfs.cpio.lz4" ] ||
+      die "no $kout/initramfs.cpio.lz4 (run tools/build-initramfs or pass --build-initramfs)"
+    spec=$(initramfs_nfs "$kout/initramfs.cpio.lz4")
+    [ -z "$spec" ] ||
+      die "the initramfs in $kout has an NFS root baked in ($spec); userdata installs need the normal initramfs. Rebuild it with tools/build-initramfs --kernel-out $kout (or pass --build-initramfs)"
+  elif [ -f "$kout/initramfs.cpio.lz4" ] && ((!build_initramfs)); then
+    spec=$(initramfs_nfs "$kout/initramfs.cpio.lz4")
+    [ -z "$spec" ] ||
+      die "the initramfs in $kout has an NFS root baked in ($spec); rebuild it with --build-initramfs or tools/build-initramfs"
+  fi
+
+  flash_args=(--images "$images" --slot "$slot")
+  [ -z "$root_image" ] || flash_args+=(--rootfs "$root_image")
+  [ -z "$serial" ] || flash_args+=(--serial "$serial")
+  ((write)) && flash_args+=(--write) || flash_args+=(--dry-run)
+  ((activate)) && flash_args+=(--activate)
+  ((yes)) && flash_args+=(--yes)
+  ((reboot)) && flash_args+=(--reboot)
+
+  images_ready=1
+  for p in ${D[BOOT_IMAGES]}; do
+    [ -f "$images/$p.img" ] || images_ready=0
+  done
+  if ((dry)) && { ((!images_ready)) || [ -z "$root_image" ]; }; then
+    note "build steps are planned; the flash plan needs the built images and root image"
+    [ -n "$root_image" ] || note "the root image will be the newest akita-rootfs-*.img.zst in $root_out"
+    run "$HERE/tools/flash-slot-b" "${flash_args[@]}" --rootfs '<built-root-image>'
+  else
+    "$HERE/tools/flash-slot-b" "${flash_args[@]}"
+  fi
+else
+  if ((build_rootfs)); then
+    build_rootfs_nfs
+  fi
+  if ((!dry)) || [ -f "$kout/initramfs.cpio.lz4" ]; then
+    [ -f "$kout/initramfs.cpio.lz4" ] ||
+      die "no $kout/initramfs.cpio.lz4 (run tools/root-on-pc build or pass --build-rootfs)"
+    spec=$(initramfs_nfs "$kout/initramfs.cpio.lz4")
+    if [ -z "$spec" ]; then
+      if ((dry)) && ((build_rootfs)); then
+        note "existing initramfs is not NFS-rooted; --build-rootfs will replace it"
+      else
+        die "the initramfs in $kout has no NFS root; build one with tools/root-on-pc build or pass --build-rootfs"
+      fi
+    fi
+  fi
+
+  # Never pass --rootfs here: userdata stays untouched.
+  flash_args=(--images "$images" --slot "$slot")
+  [ -z "$serial" ] || flash_args+=(--serial "$serial")
+  ((write)) && flash_args+=(--write) || flash_args+=(--dry-run)
+  ((activate)) && flash_args+=(--activate)
+  ((yes)) && flash_args+=(--yes)
+
+  images_ready=1
+  for p in ${D[BOOT_IMAGES]}; do
+    [ -f "$images/$p.img" ] || images_ready=0
+  done
+  if ((dry)) && ((!images_ready)); then
+    note "build steps are planned; the flash plan needs the built images"
+    run "$HERE/tools/flash-slot-b" "${flash_args[@]}"
+  else
+    "$HERE/tools/flash-slot-b" "${flash_args[@]}"
+  fi
+
+  if ((reboot)); then
+    boot_args=(--slot "$slot")
+    [ -z "$serial" ] || boot_args+=(--serial "$serial")
+    [ -z "$iface" ] || boot_args+=(--iface "$iface")
+    if ((write)); then
+      "$HERE/tools/boot-slot-b" "${boot_args[@]}"
+    else
+      run "$HERE/tools/boot-slot-b" "${boot_args[@]}"
+    fi
+  fi
+fi

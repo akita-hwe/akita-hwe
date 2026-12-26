@@ -1,0 +1,78 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# userspace/libexec/akita-firstboot against a throwaway root, with a fake
+# chroot for the account commands.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+root=$tmp/root
+mkdir -p "$root/etc/akita" "$root/etc/sudoers.d" "$root/usr/share/zoneinfo" \
+  "$root/usr/lib/systemd/system" "$root/fakebin" "$root/home"
+: >"$root/usr/share/zoneinfo/UTC"
+printf 'root:x:0:0:root:/root:/bin/sh\n' >"$root/etc/passwd"
+printf 'root:x:0:\nwheel:x:10:\n' >"$root/etc/group"
+: >"$root/usr/lib/systemd/system/sshd.service"
+: >"$root/usr/lib/systemd/system/systemd-networkd.service"
+cat >"$root/fakebin/chroot" <<'EOF'
+#!/bin/sh
+echo "chroot $*" >>"$LOG"
+exit 0
+EOF
+chmod +x "$root/fakebin/chroot"
+
+conf=$root/etc/akita/firstboot.conf
+cat >"$conf" <<'EOF'
+USERNAME=owner
+PASSWORD_HASH=$6$abc$def
+HOSTNAME=akita-phone
+TIMEZONE=UTC
+SSH_KEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest owner@host
+CREDENTIAL=password
+EOF
+
+LOG=$tmp/log PATH="$root/fakebin:$PATH" AKITA_FIRSTBOOT_ROOT="$root" \
+  userspace/libexec/akita-firstboot >/dev/null || fail "firstboot failed"
+[ -f "$conf" ] && fail "the answers file was not removed"
+[ "$(cat "$root/etc/hostname")" = akita-phone ] || fail "host name not written"
+[ "$(readlink "$root/etc/localtime")" = /usr/share/zoneinfo/UTC ] || fail "time zone not linked"
+grep -q owner "$root/root/.ssh/authorized_keys" || fail "root key not installed"
+grep -q 'PermitRootLogin prohibit-password' "$root/etc/ssh/sshd_config.d/10-akita.conf" ||
+  fail "sshd drop-in not written"
+grep -q 'useradd -m .* owner' "$tmp/log" || fail "useradd not called"
+grep -q 'chpasswd -e' "$tmp/log" || fail "chpasswd not called"
+[ -L "$root/etc/systemd/system/multi-user.target.wants/sshd.service" ] || fail "sshd not enabled"
+[ -e "$root/var/lib/akita/firstboot.done" ] || fail "no done marker"
+pass "answers applied and removed"
+
+# --check validates without changing anything
+cat >"$conf" <<'EOF'
+USERNAME=owner
+PASSWORD_HASH=$6$abc$def
+HOSTNAME=akita
+TIMEZONE=UTC
+SSH_KEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest owner@host
+EOF
+AKITA_FIRSTBOOT_ROOT="$root" userspace/libexec/akita-firstboot --check >/dev/null ||
+  fail "--check rejected a valid file"
+[ -f "$conf" ] || fail "--check removed the file"
+pass "--check is read-only"
+
+# A bad hash is refused, and the file stays for a retry.
+sed -i 's/^PASSWORD_HASH=.*/PASSWORD_HASH=plaintext/' "$conf"
+if AKITA_FIRSTBOOT_ROOT="$root" userspace/libexec/akita-firstboot >/dev/null 2>&1; then
+  fail "a plaintext password was accepted"
+fi
+[ -f "$conf" ] || fail "a refused run removed the answers"
+pass "bad answers are refused and kept"
+
+# A comment-only file (an image placeholder) counts as no answers; the unit
+# would still call it, so the script must stop before deleting it.
+printf '# no answers yet\n' >"$conf"
+if AKITA_FIRSTBOOT_ROOT="$root" userspace/libexec/akita-firstboot >/dev/null 2>&1; then
+  fail "an empty file was accepted"
+fi
+[ -f "$conf" ] || fail "an empty file was removed"
+pass "a placeholder is not an answer"

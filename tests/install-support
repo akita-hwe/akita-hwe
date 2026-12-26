@@ -1,0 +1,115 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# tools/install-device-support into a throwaway root: the files, the unit
+# links, --dry-run writing nothing, and --no-firstboot.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+root=$tmp/root
+mkdir -p "$root/etc" "$root/usr/lib/systemd/system"
+printf 'NAME="Test Linux"\nID=test\n' >"$root/etc/os-release"
+: >"$root/usr/lib/systemd/system/sshd.service"
+
+tools/install-device-support --root "$root" --cc cc >/dev/null || fail "install failed"
+for f in \
+  usr/lib/udev/rules.d/10-akita-storage.rules \
+  usr/lib/udev/rules.d/72-akita-feedbackd.rules \
+  usr/lib/udev/rules.d/78-mm-samsung-sit-cpif.rules \
+  usr/lib/udev/rules.d/80-akita-bt-addr.rules \
+  usr/lib/systemd/system/akita-modem-oem.service \
+  usr/lib/systemd/system/akita-modem.service \
+  usr/lib/systemd/system/akita-modem-online.service \
+  usr/lib/systemd/system/akita-modem-clat.service \
+  usr/lib/systemd/system/akita-gnss-codeload.service \
+  usr/lib/systemd/system/akita-gnss.service \
+  etc/geoclue/conf.d/90-akita-gnss.conf \
+  etc/systemd/system/ModemManager.service.d/10-akita-modem.conf \
+  etc/systemd/system/ModemManager.service.d/20-akita-modem-order.conf \
+  usr/bin/akita-modem-cdt usr/bin/akita-modem-clat \
+  usr/libexec/akita-modem-clat-probe.py \
+  usr/lib/systemd/system/akita-usb-rescue.service \
+  usr/lib/systemd/system/akita-display.service \
+  usr/lib/systemd/system/akita-firstboot.service \
+  usr/lib/systemd/logind.conf.d/10-akita-power-key.conf \
+  usr/lib/systemd/sleep.conf.d/10-akita.conf \
+  usr/lib/systemd/network/20-usb-gadget.network \
+  usr/lib/modprobe.d/akita-clk-acpm.conf \
+  usr/lib/modprobe.d/akita-max77759.conf \
+  etc/NetworkManager/conf.d/10-akita-usb.conf \
+  etc/NetworkManager/conf.d/zz-akita-wifi-powersave.conf \
+  usr/bin/akita-usb-rescue usr/bin/akita-bt-addr usr/bin/akita-display-start usr/bin/reboot-to \
+  usr/libexec/akita-firstboot \
+  usr/share/akita/device.conf usr/share/licenses/akita/LICENSE \
+  usr/share/licenses/akita/NOTICE; do
+  [ -e "$root/$f" ] || fail "missing $f"
+done
+pass "all support files installed"
+
+[ -L "$root/etc/systemd/system/multi-user.target.wants/akita-usb-rescue.service" ] ||
+  fail "the USB rescue is not enabled"
+[ -L "$root/etc/systemd/system/multi-user.target.wants/akita-firstboot.service" ] ||
+  fail "the firstboot unit is not enabled"
+pass "boot units enabled"
+
+[ -x "$root/usr/bin/reboot-to" ] || fail "reboot-to is not executable"
+"$root/usr/bin/reboot-to" --help >/dev/null || fail "reboot-to does not run"
+pass "reboot-to builds and runs"
+
+# --dry-run writes nothing, even into an empty directory.
+empty=$tmp/empty
+mkdir -p "$empty/etc"
+before=$(find "$empty" | sort)
+tools/install-device-support --root "$empty" --cc cc --dry-run >/dev/null || fail "--dry-run failed"
+[ "$before" = "$(find "$empty" | sort)" ] || fail "--dry-run wrote files"
+pass "--dry-run leaves the root alone"
+
+# --no-firstboot copies no unit and makes no link.
+other=$tmp/other
+mkdir -p "$other/etc"
+tools/install-device-support --root "$other" --cc cc --no-firstboot >/dev/null
+[ ! -e "$other/usr/lib/systemd/system/akita-firstboot.service" ] || fail "--no-firstboot copied the unit"
+[ ! -e "$other/usr/libexec/akita-firstboot" ] || fail "--no-firstboot copied the script"
+[ ! -e "$other/etc/systemd/system/multi-user.target.wants/akita-firstboot.service" ] || fail "--no-firstboot enabled the unit"
+[ ! -e "$other/etc/systemd/system/multi-user.target.wants/akita-modem-oem.service" ] || fail "modem OEM unit enabled without provisioning"
+pass "--no-firstboot leaves firstboot out"
+
+# The modem stack is enabled only when its private provisioning is present;
+# the OEM/GEMS unit additionally needs exynos-modem and the owner's UECAP files.
+md=$tmp/modemroot
+mkdir -p "$md/etc/akita" "$md/usr/lib/akita-vendor" "$md/usr/local/sbin" \
+  "$md/usr/share/samsung-sit/uecapconfig"
+: >"$md/usr/lib/akita-vendor/akita-vendor-chroot"
+: >"$md/etc/akita/modem-nv.sha256"
+: >"$md/usr/local/sbin/exynos-modem"
+chmod 0755 "$md/usr/local/sbin/exynos-modem"
+tools/install-device-support --root "$md" --cc cc >/dev/null || fail "provisioned modem install failed"
+for u in akita-modem akita-modem-online akita-modem-oem; do
+  [ -L "$md/etc/systemd/system/multi-user.target.wants/$u.service" ] ||
+    fail "$u not enabled with provisioned modem"
+done
+pass "modem units enabled when provisioned"
+
+# GNSS units require the private firmware, prologue and executables; the
+# GeoClue ordering drop-in is installed only when GeoClue is present.
+[ ! -e "$md/etc/systemd/system/multi-user.target.wants/akita-gnss.service" ] ||
+  fail "GNSS unit enabled without provisioning"
+gn=$tmp/gnssroot
+mkdir -p "$gn/etc/kepler-gnssd" "$gn/usr/local/sbin" "$gn/usr/lib/firmware" \
+  "$gn/usr/lib/systemd/system"
+: >"$gn/usr/lib/systemd/system/geoclue.service"
+: >"$gn/usr/lib/firmware/kepler.bin"
+: >"$gn/etc/kepler-gnssd/session-prologue.bin"
+: >"$gn/usr/local/sbin/gnss-codeload"
+: >"$gn/usr/local/sbin/kepler-gnssd"
+chmod 0755 "$gn/usr/local/sbin/gnss-codeload" "$gn/usr/local/sbin/kepler-gnssd"
+tools/install-device-support --root "$gn" --cc cc >/dev/null || fail "provisioned GNSS install failed"
+for u in akita-gnss-codeload akita-gnss; do
+  [ -L "$gn/etc/systemd/system/multi-user.target.wants/$u.service" ] ||
+    fail "$u not enabled with provisioned GNSS"
+done
+[ -f "$gn/etc/systemd/system/geoclue.service.d/10-akita-gnss.conf" ] ||
+  fail "GeoClue ordering drop-in missing"
+pass "GNSS units enabled only when provisioned"

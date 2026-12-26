@@ -1,0 +1,49 @@
+# Build products and generated images
+/out/
+/work/
+/.cache/
+*.img
+*.img.zst
+*.img.zst.sha256
+*.MANIFEST
+*.cpio
+*.lz4
+*.tar.zst
+modules-*.tar.zst
+*.log
+
+# Compiled kernel/module artifacts
+*.o
+*.ko
+*.dtb
+*.dtbo
+*.so
+*.a
+
+# Python and tooling caches
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# Private owner data (never commit factory images, firmware, backups)
+*.zip
+vendor*.img
+stuff/
+private/
+
+# Local, unshipped work patches
+/patches/
+*.patch
+
+# Editor, OS and patch-failure noise
+*.swp
+*.swo
+*~
+*.orig
+*.rej
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

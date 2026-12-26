@@ -1,0 +1,47 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# tools/build-rootfs argument checks: they must stop before Docker or a
+# download when the request is wrong.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+kout=$tmp/kernel
+mkdir -p "$kout/include/config"
+echo '6.18.0-akita' >"$kout/include/config/kernel.release"
+: >"$kout/modules-6.18.0-akita.tar.zst"
+
+tools/build-rootfs --help >/dev/null || fail "--help failed"
+pass "--help prints the header"
+
+if KERNEL_OUT="$kout" tools/build-rootfs --distro nope >/dev/null 2>&1; then
+  fail "an unknown distro was accepted"
+fi
+pass "an unknown distro is refused"
+
+if KERNEL_OUT="$kout" tools/build-rootfs --distro custom >/dev/null 2>&1; then
+  fail "--distro custom was accepted without --rootfs"
+fi
+pass "--distro custom needs a rootfs"
+
+if KERNEL_OUT="$kout" tools/build-rootfs --rootfs /nonexistent >/dev/null 2>&1; then
+  fail "a nonexistent rootfs was accepted"
+fi
+pass "a missing rootfs is refused"
+
+if KERNEL_OUT="$kout" tools/build-rootfs --owner-image /nonexistent >/dev/null 2>&1; then
+  fail "a nonexistent owner image was accepted"
+fi
+pass "a missing owner image is refused"
+
+if KERNEL_OUT="$kout" tools/build-rootfs --label 'bad label' >/dev/null 2>&1; then
+  fail "a bad label was accepted"
+fi
+pass "a bad label is refused"
+
+if KERNEL_OUT="$kout" tools/build-rootfs --image-mb 50 >/dev/null 2>&1; then
+  fail "a too-small image size was accepted"
+fi
+pass "a bad image size is refused"

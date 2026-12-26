@@ -1,0 +1,91 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# install-sensor-registry: copy the owner's AoC sensor registry from their
+# own factory image (vendor.img or the factory/image zip) into a root at
+# /usr/share/akita/sensors/registry. Google's registry scripts are owner
+# data: they are never shipped by the kit and must stay private.
+#
+#   tools/install-sensor-registry [--root DIR] SOURCE
+#
+#   --root DIR  the Linux root to install into (default /)
+#   SOURCE      vendor.img, or the factory/image zip containing it
+#
+# Nothing is sent to a phone. Run with the privileges needed to write ROOT.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=lib/common.sh
+source "$HERE/tools/lib/common.sh"
+
+root=/
+while [ $# -gt 0 ]; do
+  case $1 in
+    --root) root=${2:?--root needs a directory}; shift ;;
+    -h|--help) source "$HERE/tools/lib/usage.sh"; usage_from_header "$0"; exit 0 ;;
+    *) break ;;
+  esac
+  shift
+done
+[[ $# -eq 1 ]] || die "usage: install-sensor-registry [--root DIR] SOURCE"
+src=$(readlink -f "$1")
+[[ -f $src ]] || die "no such file: $1"
+[[ -d $root ]] || die "no such root: $root"
+root=$(cd -- "$root" && pwd -P)
+
+need debugfs "install e2fsprogs"
+need unzip "install unzip"
+need od "coreutils"
+
+magic_at() { od -An -tx4 -j "$2" -N4 "$1" | tr -d ' \n'; }
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/akita-registry.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+vendor=$src
+if [[ $(magic_at "$src" 0) == 04034b50 ]]; then
+  image=$src
+  inner=$(unzip -Z1 "$src" 2>/dev/null | grep -E '(^|/)image-[^/]*\.zip$' | sed -n 1p || true)
+  if [[ -n $inner ]]; then
+    say "Unpacking $inner from the factory zip"
+    unzip -p "$src" "$inner" > "$tmp/image.zip"
+    image=$tmp/image.zip
+  fi
+  member=$(unzip -Z1 "$image" 2>/dev/null | grep -E '(^|/)vendor\.img$' | sed -n 1p || true)
+  [[ -n $member ]] || die "no vendor.img in $(basename "$src")"
+  say "Unpacking vendor.img"
+  unzip -p "$image" "$member" > "$tmp/vendor.img"
+  vendor=$tmp/vendor.img
+fi
+if [[ $(magic_at "$vendor" 0) == ed26ff3a ]]; then
+  need simg2img "install android-tools"
+  say "Unsparsing vendor.img"
+  mkdir -p "$tmp" && simg2img "$vendor" "$tmp/vendor.raw"
+  vendor=$tmp/vendor.raw
+fi
+
+say "Reading /etc/sensors/registry from vendor image"
+mkdir -p "$tmp/raw"
+debugfs -R "rdump /etc/sensors/registry \"$tmp/raw\"" "$vendor" >/dev/null 2>&1 || true
+count=$(find "$tmp/raw" -type f -name '*.reg' 2>/dev/null | wc -l)
+((count > 0)) || die "/etc/sensors/registry is missing or empty in $(basename "$src")"
+# debugfs rdump keeps the directory's own name under the target (one or more
+# levels); pick the outermost directory that directly holds .reg files.
+regdir=$(find "$tmp/raw" -type f -name '*.reg' -printf '%h\n' 2>/dev/null |
+  awk -F/ '{print NF, $0}' | sort -n -k1,1 | head -1 | cut -d' ' -f2-)
+[[ -n $regdir && -d $regdir ]] || die "could not locate extracted registry directory"
+
+dest=$root/usr/share/akita/sensors/registry
+old=$root/usr/share/akita/sensors/registry.old
+install -d -m 755 "$root/usr/share/akita/sensors"
+rm -rf "$old"
+[[ ! -e $dest ]] || mv "$dest" "$old"
+install -d -m 700 "$dest"
+cp -a "$regdir/." "$dest/"
+find "$dest" -type d -exec chmod 700 {} +
+find "$dest" -type f -exec chmod 600 {} +
+if [[ $(id -u) -eq 0 ]]; then
+  chown -R root:root "$dest"
+fi
+rm -rf "$old"
+install -d -m 700 "$root/etc/akita/sensors/registry" 2>/dev/null || true
+
+say "Installed $count registry scripts into $dest"
+say "Owner data: keep this private, never commit it."

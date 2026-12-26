@@ -1,0 +1,192 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# tools/install-phone against fake images and fastboot: userdata is the
+# default target, AKITA_TARGET/--target selects the optional NFS target,
+# and a mismatched initramfs is refused.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+
+tools/install-phone --help >/dev/null || fail "--help failed"
+pass "--help prints the header"
+
+unset AKITA_TARGET AKITA_SLOT KERNEL_OUT OUT_DIR
+
+if tools/install-phone --target bogus >/dev/null 2>&1; then
+  fail "an unknown target was accepted"
+fi
+pass "targets other than userdata/nfs are refused"
+
+if tools/install-phone --slot c >/dev/null 2>&1; then
+  fail "an unknown slot was accepted"
+fi
+pass "slots other than a/b are refused"
+
+for c in lz4 cpio mke2fs dumpe2fs; do
+  command -v "$c" >/dev/null || { echo "ok - # skip: no $c"; exit 0; }
+done
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+kout=$tmp/kernel
+images=$kout/images
+bin=$tmp/bin
+mkdir -p "$kout/include/config" "$images" "$bin"
+echo '6.18.0-akita' >"$kout/include/config/kernel.release"
+for p in boot init_boot vendor_boot vendor_kernel_boot dtbo; do
+  truncate -s 1M "$images/$p.img"
+done
+
+# Minimal ext4 root labelled akita-root.
+tree=$tmp/tree
+mkdir -p "$tree/etc"
+: >"$tree/etc/os-release"
+root=$tmp/root.img
+mke2fs -q -t ext4 -L akita-root -d "$tree" "$root" 32M ||
+  fail "could not make a test root image"
+
+cat >"$bin/fastboot" <<'EOF'
+#!/bin/bash
+echo "fastboot $*" >>"$LOG"
+if [ "$1" = devices ]; then
+  printf 'SERIAL123\tfastboot\n'
+  exit 0
+fi
+if [ "$1" = -s ]; then shift 2; fi
+if [ "$1" = getvar ]; then
+  case $2 in
+    product) echo 'product: akita' ;;
+    unlocked) echo 'unlocked: yes' ;;
+    current-slot) echo 'current-slot: a' ;;
+    partition-size:boot_a|partition-size:boot_b) echo "$2: 0x4000000" ;;
+    partition-size:init_boot_a|partition-size:init_boot_b) echo "$2: 0x800000" ;;
+    partition-size:vendor_boot_a|partition-size:vendor_boot_b) echo "$2: 0x800000" ;;
+    partition-size:vendor_kernel_boot_a|partition-size:vendor_kernel_boot_b) echo "$2: 0x4000000" ;;
+    partition-size:dtbo_a|partition-size:dtbo_b) echo "$2: 0x800000" ;;
+    *) echo "$2: " ;;
+  esac
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$bin/fastboot"
+
+make_initrd() { # OUT [NFS_SPEC]
+  local out=$1 spec=${2-} stage
+  stage=$(mktemp -d "$tmp/stage.XXXXXX")
+  mkdir -p "$stage/etc"
+  printf 'boot_b init_boot_b vendor_boot_b vendor_kernel_boot_b dtbo_b userdata\n' \
+    >"$stage/etc/akita-ufs-rw"
+  printf 'running\n' >"$stage/etc/akita-ufs-rw-slot"
+  [ -z "$spec" ] || printf '%s\n' "$spec" >"$stage/etc/akita-nfsroot"
+  (cd "$stage" && find . | LC_ALL=C sort | cpio -o -H newc --quiet) |
+    lz4 -l -9 -q >"$out"
+  rm -rf "$stage"
+}
+
+log=$tmp/log
+
+# Normal userdata initramfs (no NFS root).
+make_initrd "$kout/initramfs.cpio.lz4"
+
+: >"$log"
+out=$(env -u AKITA_TARGET LOG="$log" PATH="$bin:$PATH" \
+  tools/install-phone --target userdata --kernel-out "$kout" \
+  --images "$images" --root-image "$root")
+grep -q 'flash boot_a' <<<"$out" || fail "the dry run did not plan slot A"
+grep -q 'flash userdata' <<<"$out" || fail "the dry run did not plan userdata"
+grep -q 'fastboot flash' "$log" && fail "the dry run flashed" || true
+pass "--target userdata plans the slot A + userdata install without writing"
+
+: >"$log"
+env -u AKITA_TARGET LOG="$log" PATH="$bin:$PATH" \
+  tools/install-phone --target userdata --kernel-out "$kout" \
+  --images "$images" --root-image "$root" --write --yes >/dev/null ||
+  fail "the userdata write failed"
+for p in boot init_boot vendor_boot vendor_kernel_boot dtbo; do
+  grep -q "flash ${p}_a " "$log" || fail "${p}_a was not flashed"
+done
+grep -q 'flash userdata ' "$log" || fail "userdata was not flashed"
+grep -q 'flash .*_b ' "$log" && fail "the userdata install wrote slot B" || true
+[ "$(grep -c 'flash ' "$log")" = 6 ] ||
+  fail "the userdata install wrote something other than slot A and userdata"
+pass "--target userdata --write installs slot A and the root image to userdata"
+
+# --slot b keeps slot B available for a userdata install.
+: >"$log"
+out=$(env -u AKITA_TARGET LOG="$log" PATH="$bin:$PATH" \
+  tools/install-phone --target userdata --slot b --kernel-out "$kout" \
+  --images "$images" --root-image "$root")
+grep -q 'flash boot_b' <<<"$out" || fail "--slot b did not plan slot B"
+grep -q 'flash userdata' <<<"$out" || fail "--slot b did not plan userdata"
+pass "--slot b selects slot B for the userdata target"
+
+# AKITA_TARGET=userdata selects the same opt-in install path.
+: >"$log"
+out=$(AKITA_TARGET=userdata LOG="$log" PATH="$bin:$PATH" \
+  tools/install-phone --kernel-out "$kout" --images "$images" \
+  --root-image "$root")
+grep -q 'flash userdata' <<<"$out" || fail "AKITA_TARGET=userdata did not plan userdata"
+grep -q 'flash boot_a' <<<"$out" || fail "AKITA_TARGET=userdata did not default to slot A"
+pass "AKITA_TARGET=userdata selects the userdata target (slot A default)"
+
+# An NFS-root initramfs must be refused for a userdata install.
+make_initrd "$kout/initramfs.cpio.lz4" "172.16.42.2:$tmp/mnt"
+if out=$(env -u AKITA_TARGET LOG="$log" PATH="$bin:$PATH" \
+  tools/install-phone --target userdata --kernel-out "$kout" \
+  --images "$images" --root-image "$root" 2>&1); then
+  fail "a userdata install accepted an NFS-root initramfs"
+fi
+grep -q 'NFS root' <<<"$out" || fail "the refusal did not explain the NFS initramfs"
+pass "userdata refuses an initramfs with an NFS root baked in"
+
+# Build flags are only planned in a dry run, and can replace an NFS image.
+make_initrd "$kout/initramfs.cpio.lz4" "172.16.42.2:$tmp/mnt"
+: >"$log"
+out=$(env -u AKITA_TARGET LOG="$log" PATH="$bin:$PATH" \
+  tools/install-phone --target userdata --kernel-out "$kout" --images "$images" \
+  --build-initramfs --build-images --build-rootfs --dry-run)
+for step in build-initramfs build-images build-rootfs flash-slot-b; do
+  grep -q "$step" <<<"$out" || fail "the dry-run build plan is missing $step"
+done
+grep -q 'flash ' "$log" && fail "the dry-run build plan wrote the phone" || true
+pass "build steps are planned without writing anything"
+
+# With no target/flag, the NFS target is the default.
+: >"$log"
+out=$(env -u AKITA_TARGET LOG="$log" PATH="$bin:$PATH" \
+  tools/install-phone --kernel-out "$kout" --images "$images")
+grep -q 'flash boot_b' <<<"$out" || fail "the default NFS dry run did not plan slot B"
+grep -q 'flash userdata' <<<"$out" && fail "the default target planned userdata" || true
+pass "the default target is NFS and never plans userdata"
+
+: >"$log"
+env -u AKITA_TARGET LOG="$log" PATH="$bin:$PATH" \
+  tools/install-phone --kernel-out "$kout" --images "$images" \
+  --write --yes >/dev/null || fail "the default NFS write failed"
+[ "$(grep -c 'flash ' "$log")" = 5 ] ||
+  fail "the default NFS install wrote something other than slot B's five images"
+for p in boot init_boot vendor_boot vendor_kernel_boot dtbo; do
+  grep -q "flash ${p}_b " "$log" || fail "the default NFS install did not flash ${p}_b"
+done
+grep -q 'flash userdata ' "$log" && fail "the default NFS install wrote userdata" || true
+pass "default --write flashes slot B only"
+
+# A normal initramfs must be refused for the NFS target.
+make_initrd "$kout/initramfs.cpio.lz4"
+if out=$(env -u AKITA_TARGET LOG="$log" PATH="$bin:$PATH" \
+  tools/install-phone --kernel-out "$kout" --images "$images" 2>&1); then
+  fail "the default NFS target accepted a normal initramfs"
+fi
+grep -q 'no NFS root' <<<"$out" || fail "the refusal did not explain the missing NFS root"
+pass "nfs refuses an initramfs with no NFS root"
+
+# --target overrides the environment.
+make_initrd "$kout/initramfs.cpio.lz4" "172.16.42.2:$tmp/mnt"
+if AKITA_TARGET=nfs LOG="$log" PATH="$bin:$PATH" \
+  tools/install-phone --target userdata --kernel-out "$kout" \
+  --images "$images" --root-image "$root" >/dev/null 2>&1; then
+  fail "--target did not override AKITA_TARGET"
+fi
+pass "--target overrides AKITA_TARGET"

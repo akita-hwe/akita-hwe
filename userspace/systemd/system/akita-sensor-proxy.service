@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# iio-sensor-proxy's D-Bus API (net.hadess.SensorProxy) from the AoC's
+# sensors, at boot after akita-aoc.service. Requires the owner's sensor
+# registry in /usr/share/akita/sensors/registry (private, never shipped).
+[Unit]
+Description=Akita sensor proxy for the AoC's sensors (net.hadess.SensorProxy)
+Requires=akita-aoc.service
+After=akita-aoc.service dbus.service
+ConditionPathExists=/dev/acd-com.google.usf
+ConditionPathExists=/usr/share/akita/sensors/registry
+
+[Service]
+Type=dbus
+BusName=net.hadess.SensorProxy
+Environment=AKITA_PANEL_HZ=drm
+ExecStart=/usr/bin/akita-sensor-proxy
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Load the MAX77759 charger stack in the initramfs. Only the input-current
+# limit can differ between runs; the charge current, float voltage and
+# temperature guard are fixed by the board DTB and this script.
+#
+#   akita-charger [500|900]     default 500 mA (safe on any PC USB port)
+#
+# If the module is already loaded with a different limit, it is reloaded.
+set -u
+
+MODDIR=/lib/modules/akita
+say() { echo "akita: $*"; }
+
+ilim=${1:-500}
+case "$ilim" in
+  500) ilim_ua=500000;;
+  900) ilim_ua=900000;;
+  *) echo "usage: akita-charger [500|900]" >&2; exit 2;;
+esac
+
+load_mod() {
+  name=$1
+  shift
+  grep -q "^$name " /proc/modules 2>/dev/null && return 0
+  [ -f "$MODDIR/$name.ko" ] || return 1
+  insmod "$MODDIR/$name.ko" "$@" 2>/dev/null || modprobe "$name" "$@" 2>/dev/null
+}
+
+load_mod max77759 || { say "could not load max77759"; exit 1; }
+load_mod max17042_battery || { say "could not load max17042_battery"; exit 1; }
+load_mod gs101_acpm_tmu ||
+  say "gs101_acpm_tmu not loaded (thermal guard will report missing zones)"
+
+if grep -q '^max77759_charger ' /proc/modules 2>/dev/null; then
+  loaded=$(cat /sys/module/max77759_charger/parameters/default_ilim_ua 2>/dev/null)
+  loaded_tg=$(cat /sys/module/max77759_charger/parameters/thermal_guard 2>/dev/null)
+  if [ "$loaded" = "$ilim_ua" ] && [ "$loaded_tg" = "Y" ]; then
+    say "charger already loaded ($ilim mA input, DTB float, temperature + thermal guard)"
+    exit 0
+  fi
+  rmmod max77759_charger || { say "could not unload max77759_charger"; exit 1; }
+fi
+
+insmod "$MODDIR/max77759_charger.ko" default_ilim_ua="$ilim_ua" temp_guard=1 \
+  thermal_guard=1 2>/dev/null ||
+  modprobe max77759_charger default_ilim_ua="$ilim_ua" temp_guard=1 \
+    thermal_guard=1 2>/dev/null ||
+  { say "could not load max77759_charger"; exit 1; }
+say "charger loaded ($ilim mA input, DTB float, temperature + thermal guard)"

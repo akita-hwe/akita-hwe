@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: MIT
+# ModemManager: Samsung SIT modem on the vendor `cpif` kernel transport.
+#
+# The vendor kernel (Pixel 8a) does not expose the mainline `s5300-modem`
+# wwan ports. `cpif` creates the SIT control channels as /dev/umts_ipcN in
+# its own "cpif" subsystem, and the packet netdevs as rmnet* under "net".
+# Both are virtual, class-created devices: they have no driver symlink and
+# no "wwan" parent, so none of ModemManager's default candidate rules or
+# plugin filters match them.
+#
+# This file supplies what the stock rules cannot:
+#   ID_MM_CANDIDATE          - mandatory; MM ignores ports without it
+#   ID_MM_DEVICE_PROCESS     - allowlist; cpif/net nodes are virtual, which
+#                              the strict filter otherwise rejects
+#   ID_MM_PORT_TYPE_SIT      - the port is the SIT control channel
+#   ID_MM_SIT_LOGICAL_STACK  - which logical stack this modem drives
+#   ID_MM_PHYSDEV_UID        - group a control node with its data netdevs
+#
+# One MMDevice (one ModemManager modem) per logical stack. The plugin's shared
+# CP object is keyed by the node-name prefix, so both devices drive the same CP:
+# it opens both control nodes, configures the DSDS slot mapping once, and each
+# modem then uses its own stack. /dev/umts_ipc0 is stack 0 (physical SIM),
+# /dev/umts_ipc1 is stack 1 (eSIM).
+#
+# Data ports must be split by stack: the bearer looks up `rmnet(cid-1)` by name
+# and the CP allocates stack 0 contexts from CID 2 (rmnet1) and stack 1
+# contexts from CID 17 (rmnet16). rmnet0 is the attach context.
+#
+# The carrier database is the owner's copy of Android's
+# /vendor/firmware/carrierconfig; the host root has that path symlinked to
+# /usr/share/samsung-sit/carrierconfig so ModemManager can read cfg.db while
+# the CP fetches the manifest files over RFS from the vendor chroot's rfsd.
+
+ACTION!="add|change", GOTO="mm_samsung_sit_cpif_end"
+
+# Stack 0: physical SIM.
+SUBSYSTEM=="cpif", KERNEL=="umts_ipc0", \
+  ENV{ID_MM_CANDIDATE}="1", \
+  ENV{ID_MM_DEVICE_PROCESS}="1", \
+  ENV{ID_MM_PORT_TYPE_SIT}="1", \
+  ENV{ID_MM_SIT_LOGICAL_STACK}="0", \
+  ENV{ID_MM_SIT_CARRIER_CONFIG_DIRECTORY}="/vendor/firmware/carrierconfig", \
+  ENV{ID_MM_PHYSDEV_UID}="samsung-sit-cpif-0"
+
+# Stack 1: eSIM.
+SUBSYSTEM=="cpif", KERNEL=="umts_ipc1", \
+  ENV{ID_MM_CANDIDATE}="1", \
+  ENV{ID_MM_DEVICE_PROCESS}="1", \
+  ENV{ID_MM_PORT_TYPE_SIT}="1", \
+  ENV{ID_MM_SIT_LOGICAL_STACK}="1", \
+  ENV{ID_MM_SIT_CARRIER_CONFIG_DIRECTORY}="/vendor/firmware/carrierconfig", \
+  ENV{ID_MM_PHYSDEV_UID}="samsung-sit-cpif-1"
+
+# Stack 0 data ports: rmnet0..15 (CID 2..16 -> rmnet1..15).
+SUBSYSTEM=="net", KERNEL=="rmnet0|rmnet1|rmnet2|rmnet3|rmnet4|rmnet5|rmnet6|rmnet7|rmnet8|rmnet9|rmnet10|rmnet11|rmnet12|rmnet13|rmnet14|rmnet15", \
+  ENV{ID_MM_CANDIDATE}="1", \
+  ENV{ID_MM_DEVICE_PROCESS}="1", \
+  ENV{ID_MM_PHYSDEV_UID}="samsung-sit-cpif-0"
+
+# Stack 1 data ports: rmnet16..29 (CID 17..30 -> rmnet16..29).
+SUBSYSTEM=="net", KERNEL=="rmnet16|rmnet17|rmnet18|rmnet19|rmnet20|rmnet21|rmnet22|rmnet23|rmnet24|rmnet25|rmnet26|rmnet27|rmnet28|rmnet29", \
+  ENV{ID_MM_CANDIDATE}="1", \
+  ENV{ID_MM_DEVICE_PROCESS}="1", \
+  ENV{ID_MM_PHYSDEV_UID}="samsung-sit-cpif-1"
+
+LABEL="mm_samsung_sit_cpif_end"

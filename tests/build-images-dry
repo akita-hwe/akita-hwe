@@ -1,0 +1,36 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# tools/build-images --dry-run against a fake kernel build and toolchain:
+# every image in the layout is planned, nothing is written.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+for c in lz4 cpio python3 sha256sum; do
+  command -v "$c" >/dev/null || { echo "ok - # skip: no $c"; exit 0; }
+done
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+kout=$tmp/kernel
+tc=$tmp/tc
+mkdir -p "$kout/include/config" "$kout/arch/arm64/boot/dts/exynos/google" \
+  "$kout/scripts/dtc" "$tc/mkbootimg/gki" "$tc/libufdt/utils/src" "$tc/avb/test/data"
+echo '6.18.0-akita' >"$kout/include/config/kernel.release"
+: >"$kout/arch/arm64/boot/Image"
+: >"$kout/arch/arm64/boot/dts/exynos/google/zuma-akita.dtb"
+: >"$kout/initramfs.cpio.lz4"
+printf '#!/bin/sh\necho fake-dtc\n' >"$kout/scripts/dtc/dtc"
+chmod +x "$kout/scripts/dtc/dtc"
+: >"$tc/mkbootimg/mkbootimg.py"
+: >"$tc/libufdt/utils/src/mkdtboimg.py"
+: >"$tc/avb/avbtool.py"
+: >"$tc/avb/test/data/testkey_rsa4096.pem"
+
+out=$(tools/build-images --kernel-out "$kout" --toolchain "$tc" --dtc "$kout/scripts/dtc/dtc" --dry-run)
+for name in boot.img init_boot.img vendor_boot.img vendor_kernel_boot.img dtbo.img; do
+  grep -q "$name" <<<"$out" || fail "$name is not in the plan"
+done
+grep -q 'add_hash_footer' <<<"$out" || fail "AVB footers are not in the plan"
+grep -q 'vendor_kernel_boot' <<<"$out" || fail "the vendor_kernel_boot layout is not used"
+[ ! -e "$kout/images" ] || fail "--dry-run created images"
+pass "the complete layout is planned and nothing is written"

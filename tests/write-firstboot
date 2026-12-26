@@ -1,0 +1,44 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# tools/write-firstboot against a small real ext4 image: the answers and the
+# key are in the output, the input is untouched, and the image checks clean.
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+fail() { printf 'not ok - %s\n' "$1" >&2; exit 1; }
+pass() { printf 'ok - %s\n' "$1"; }
+for c in mke2fs debugfs e2fsck zstd sha256sum; do
+  command -v "$c" >/dev/null || { echo "ok - # skip: no $c"; exit 0; }
+done
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+tree=$tmp/tree
+mkdir -p "$tree/etc" "$tree/root"
+: >"$tree/etc/os-release"
+mke2fs -q -t ext4 -L akita-root -d "$tree" "$tmp/in.img" 32M || fail "could not make a test image"
+cat >"$tmp/firstboot.conf" <<'EOF'
+USERNAME=owner
+PASSWORD_HASH=$6$abc$def
+HOSTNAME=akita
+TIMEZONE=UTC
+SSH_KEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest owner@host
+EOF
+tools/write-firstboot "$tmp/in.img" "$tmp/firstboot.conf" --out "$tmp/out.img.zst" >/dev/null ||
+  fail "write-firstboot failed"
+[ -f "$tmp/out.img.zst" ] && [ -f "$tmp/out.img.zst.sha256" ] || fail "no output or checksum"
+zstd -q -dc "$tmp/out.img.zst" >"$tmp/check.img"
+cmp -s <(debugfs -R 'cat /etc/akita/firstboot.conf' "$tmp/check.img" 2>/dev/null) "$tmp/firstboot.conf" ||
+  fail "the answers did not round-trip"
+debugfs -R 'cat /root/.ssh/authorized_keys' "$tmp/check.img" 2>/dev/null | grep -q 'ssh-ed25519' ||
+  fail "the key did not round-trip"
+e2fsck -fn "$tmp/check.img" >/dev/null 2>&1 || fail "the output does not check clean"
+pass "answers, key and a clean image"
+
+# A file with no key is refused.
+cat >"$tmp/bad.conf" <<'EOF'
+USERNAME=owner
+PASSWORD_HASH=$6$abc$def
+EOF
+if tools/write-firstboot "$tmp/in.img" "$tmp/bad.conf" --out "$tmp/bad.img.zst" >/dev/null 2>&1; then
+  fail "a file without a key was accepted"
+fi
+pass "a key is required"

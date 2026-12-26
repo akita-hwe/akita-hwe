@@ -1,0 +1,177 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Write the Pixel 8a's boot images for one slot, and optionally a root image
+# to userdata, with fastboot. Nothing else is ever written: no unsuffixed
+# partition, no other slot, no bootloader, radio, devinfo, persist or modem
+# partition, and no `--set-active` unless asked.
+#
+#   tools/flash-slot-b --images DIR [--rootfs FILE] [--slot a|b]
+#                      [--serial SERIAL] [--write] [--activate] [--reboot]
+#                      [--yes] [--reinstall]
+#
+# It is a dry run unless --write is given: it reads the phone and prints
+# every command. --write asks you to type the codename unless --yes is
+# given. --rootfs writes userdata, which ERASES whatever is there (stock
+# Android's data or the previous install).
+#
+# Slot selection:
+#   --slot a          replace stock Android's boot images on slot A
+#                     (default when --rootfs is given)
+#   --slot b          install beside slot A on slot B (default without --rootfs)
+#   AKITA_SLOT=a|b    same as --slot
+#
+#   --images DIR      the images from tools/build-images
+#   --rootfs FILE     a root image (.img.zst) for userdata; defaults to slot A
+#   --serial SERIAL   the phone; required if more than one is in fastboot
+#   --activate        fastboot --set-active=<slot> after the writes
+#   --reboot          fastboot reboot after the writes
+#   --yes             do not ask for the codename to be typed
+#   --reinstall       allow replacing slot B while slot B is the active slot
+#
+# Writing slot A replaces stock Android; writing userdata loses Android's
+# data on either slot. Read docs/SAFETY.md first.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source "$HERE/tools/lib/common.sh"
+load_device "$HERE/device.conf"
+
+images=${KERNEL_OUT:-$HERE/out/kernel}/images
+rootfs=""
+slot=${AKITA_SLOT:-}
+serial=""
+write=0 activate=0 reboot=0 yes=0 reinstall=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --images) images=${2:?--images needs a directory}; shift ;;
+    --rootfs) rootfs=${2:?--rootfs needs a file}; shift ;;
+    --slot) slot=${2:?--slot needs a or b}; shift ;;
+    --serial) serial=${2:?--serial needs a value}; shift ;;
+    --write) write=1 ;;
+    --dry-run) write=0 ;;
+    --activate) activate=1 ;;
+    --reboot) reboot=1 ;;
+    --yes) yes=1 ;;
+    --reinstall) reinstall=1 ;;
+    -h|--help) source "$HERE/tools/lib/usage.sh"; usage_from_header "$0"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+  shift
+done
+if [ -z "$slot" ]; then
+  if [ -n "$rootfs" ]; then slot=a; else slot=b; fi
+fi
+case $slot in
+  a|b) ;;
+  *) die "--slot (or AKITA_SLOT) must be a or b" ;;
+esac
+suffix=_$slot
+need fastboot
+need sha256sum
+[ -d "$images" ] || die "no images in $images (run tools/build-images)"
+for p in ${D[BOOT_IMAGES]}; do
+  [ -f "$images/$p.img" ] || die "missing $images/$p.img"
+done
+rootfs_to_flash=""
+rootfs_tmp=""
+cleanup_rootfs() { [ -z "$rootfs_tmp" ] || rm -f "$rootfs_tmp"; }
+trap cleanup_rootfs EXIT
+if [ -z "$rootfs" ] && [ -f "$images/kernel-release" ]; then
+  note "kernel $(cat "$images/kernel-release" 2>/dev/null), but no root image: its modules are not checked"
+fi
+if [ -n "$rootfs" ]; then
+  [ -f "$rootfs" ] || die "no root image $rootfs"
+  need dumpe2fs
+  if [ "${rootfs##*.}" = zst ]; then
+    need zstd
+    rootfs_tmp=$(mktemp --suffix=.img)
+    say "Decompressing $rootfs ($(du -h "$rootfs" | cut -f1) compressed)"
+    zstd -q -dc "$rootfs" >"$rootfs_tmp" || die "could not decompress $rootfs"
+    rootfs_to_flash=$rootfs_tmp
+  else
+    rootfs_to_flash=$rootfs
+  fi
+  label=$(dumpe2fs -h "$rootfs_to_flash" 2>/dev/null | sed -n 's/^Filesystem volume name: *//p' || true)
+  [ "${label:-}" = "${D[ROOT_LABEL]:-akita-root}" ] ||
+    die "$rootfs is not labelled ${D[ROOT_LABEL]:-akita-root} (label '${label:-none}'); build it with tools/build-rootfs"
+  if [ "${rootfs##*.}" = zst ]; then
+    manifest=${rootfs%.img.zst}.MANIFEST
+  else
+    manifest=${rootfs%.img}.MANIFEST
+  fi
+  [ -f "$manifest" ] || manifest=""
+  want=$(cat "$images/kernel-release" 2>/dev/null || true)
+  if [ -n "$manifest" ] && [ -n "$want" ]; then
+    got=$(sed -n 's/^kernel modules: \([^ ]*\).*/\1/p' "$manifest")
+    [ -z "$got" ] || [ "$got" = "$want" ] ||
+      die "the boot images are kernel $want but the root image has modules for $got; rebuild one to match"
+    [ -z "$got" ] || note "kernel $want, its modules in the root image"
+  fi
+fi
+
+if [ -z "$serial" ]; then
+  mapfile -t devs < <(fastboot devices | awk '{print $1}')
+  [ ${#devs[@]} -eq 1 ] || die "found ${#devs[@]} phones in fastboot; pass --serial"
+  serial=${devs[0]}
+fi
+fb() { fastboot -s "$serial" "$@"; }
+getvar() {
+  local key=$1
+  fb getvar "$key" 2>&1 | sed -n "s/^$key: *//p" | sed -n 1p
+}
+
+product=$(getvar product)
+[ "$product" = "${D[CODENAME]}" ] || die "this is '$product', not ${D[CODENAME]} (${D[NAME]}); refusing"
+[ "$(getvar unlocked)" = yes ] || die "the bootloader is locked; unlocking erases everything and is your decision"
+cur=$(getvar current-slot)
+if [ "$slot" = b ] && [ "$cur" = b ] && ((!reinstall)); then
+  die "the phone runs from slot B: that is an installed system (or stock after an update). Pass --reinstall if you mean to replace it"
+fi
+if [ "$cur" = "$slot" ]; then
+  note "slot $slot is the active slot and will be rewritten"
+fi
+
+declare -A size=()
+for p in ${D[BOOT_IMAGES]}; do
+  part=${p}${suffix}
+  ps=$(getvar "partition-size:$part")
+  [[ $ps =~ ^0x[0-9a-fA-F]+$ ]] || die "the phone reports no partition-size for $part"
+  bytes=$((ps))
+  isize=$(stat -c %s "$images/$p.img")
+  ((isize <= bytes)) || die "$p.img is $isize bytes, larger than $part ($bytes)"
+  for e in ${D[AVB_FOOTERS]:-}; do
+    [ "${e%%:*}" != "$p" ] || { (( $((${e#*:})) == bytes )) ||
+      die "AVB_FOOTERS pads $p to ${e#*:} bytes, but $part is $bytes"; }
+  done
+  size[$p]=$bytes
+done
+
+say "Phone: ${D[NAME]} ($product), serial $serial, current slot ${cur:-?}, target slot $slot"
+for p in ${D[BOOT_IMAGES]}; do
+  note "flash ${p}${suffix} <- $images/$p.img ($(stat -c %s "$images/$p.img") bytes / ${size[$p]})"
+done
+[ -z "$rootfs" ] || note "flash userdata <- $rootfs_to_flash (ERASES userdata)"
+((activate)) && note "set-active=$slot"
+((reboot)) && note "reboot"
+
+if ((!write)); then
+  say "Dry run: nothing was written. Add --write to do it."
+  exit 0
+fi
+if ((!yes)); then
+  [ -t 0 ] || die "no terminal to type the codename on; pass --yes if you mean it"
+  printf 'Type %s to write slot %s: ' "${D[CODENAME]}" "$slot" >&2
+  read -r answer || die "no answer"
+  [ "$answer" = "${D[CODENAME]}" ] || die "not ${D[CODENAME]}: nothing written"
+fi
+for p in ${D[BOOT_IMAGES]}; do
+  part=${p}${suffix}
+  say "Flashing $part"
+  fb flash "$part" "$images/$p.img" || die "flashing $part failed; slot $slot is incomplete. Do not boot it; flash again"
+done
+if [ -n "$rootfs" ]; then
+  say "Flashing userdata (this erases it)"
+  fb flash userdata "$rootfs_to_flash" || die "flashing userdata failed; slot $slot is complete but userdata is not"
+fi
+((activate)) && { say "Setting slot $slot active"; fb --set-active="$slot" || die "could not set slot $slot active"; }
+((reboot)) && { say "Rebooting"; fb reboot || true; }
+say "Done."

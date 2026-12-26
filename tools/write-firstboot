@@ -1,0 +1,96 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Put the owner's answers into a root image before flashing it, so the
+# distribution-neutral firstboot unit creates the account on the first boot.
+#
+#   tools/write-firstboot IMAGE CONF [--out FILE]
+#
+# IMAGE is a root image from tools/build-rootfs (.img or .img.zst), CONF is a
+# firstboot file (USERNAME, PASSWORD_HASH, HOSTNAME, TIMEZONE, SSH_KEY, ...).
+# The image is never changed in place: the result goes to --out, or to
+# <image>-firstboot.img.zst next to it, with its .sha256.
+#
+# The image's root is locked, so CONF must hold at least one SSH_KEY (the
+# account it creates may not be usable until you log in as root). The unit
+# reads and deletes /etc/akita/firstboot.conf on the first boot.
+#
+# Needs debugfs and e2fsck (e2fsprogs) and zstd for a compressed image.
+set -euo pipefail
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source "$HERE/tools/lib/common.sh"
+load_device "$HERE/device.conf"
+
+[ $# -ge 2 ] || { source "$HERE/tools/lib/usage.sh"; usage_from_header "$0" >&2; exit 2; }
+src=$1 conf=$2
+out=""
+shift 2
+while [ $# -gt 0 ]; do
+  case $1 in
+    --out) out=${2:?--out needs a file}; shift ;;
+    -h|--help) source "$HERE/tools/lib/usage.sh"; usage_from_header "$0"; exit 0 ;;
+    *) die "unknown argument $1" ;;
+  esac
+  shift
+done
+[ -f "$src" ] || die "no root image $src"
+[ -f "$conf" ] || die "no answers file $conf"
+need debugfs e2fsck sha256sum
+grep -q '^USERNAME=' "$conf" || die "$conf has no USERNAME (is it a placeholder?)"
+grep -q '^SSH_KEY=' "$conf" || die "$conf has no SSH_KEY: a locked root image would have no way in"
+grep -q '^PASSWORD_HASH=' "$conf" || die "$conf has no PASSWORD_HASH"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+raw=$tmp/root.img
+if [ "${src##*.}" = zst ]; then
+  need zstd
+  zstd -q -dc "$src" >"$raw" || die "could not decompress $src"
+else
+  cp "$src" "$raw"
+fi
+label=$(dumpe2fs -h "$raw" 2>/dev/null | sed -n 's/^Filesystem volume name: *//p')
+[ "${label:-}" = "${D[ROOT_LABEL]:-akita-root}" ] ||
+  die "$src is not labelled ${D[ROOT_LABEL]:-akita-root} (label '${label:-none}')"
+
+# The keys, one per line, from the answers file. The rest of the file is
+# validated by the unit on the phone.
+grep '^SSH_KEY=' "$conf" | sed 's/^SSH_KEY=//' >"$tmp/authorized_keys"
+[ -s "$tmp/authorized_keys" ] || die "$conf has no usable SSH_KEY"
+
+mkdirs=""
+for d in /etc/akita /root/.ssh; do
+  debugfs -R "stat $d" "$raw" 2>/dev/null | grep -c '^Inode:' >/dev/null || mkdirs+="mkdir $d"$'\n'
+done
+# debugfs splits commands at blanks; quote a path with double quotes.
+dq() { printf '"%s"' "${1//\"/\"\"}"; }
+debugfs -w -f - "$raw" >/dev/null 2>&1 <<EOF || die "debugfs could not write the image"
+${mkdirs}rm /etc/akita/firstboot.conf
+write $(dq "$conf") /etc/akita/firstboot.conf
+sif /etc/akita mode 040700
+sif /etc/akita/firstboot.conf mode 0100600
+sif /etc/akita/firstboot.conf uid 0
+sif /etc/akita/firstboot.conf gid 0
+rm /root/.ssh/authorized_keys
+write $(dq "$tmp/authorized_keys") /root/.ssh/authorized_keys
+sif /root/.ssh mode 040700
+sif /root/.ssh/authorized_keys mode 0100600
+sif /root/.ssh/authorized_keys uid 0
+sif /root/.ssh/authorized_keys gid 0
+EOF
+cmp -s <(debugfs -R "cat /etc/akita/firstboot.conf" "$raw" 2>/dev/null) "$conf" ||
+  die "firstboot.conf did not read back"
+cmp -s <(debugfs -R "cat /root/.ssh/authorized_keys" "$raw" 2>/dev/null) "$tmp/authorized_keys" ||
+  die "authorized_keys did not read back"
+e2fsck -fn "$raw" >/dev/null 2>&1 || die "the image does not check clean after the writes"
+
+if [ -z "$out" ]; then
+  case $src in
+    *.img.zst) out=${src%.img.zst}-firstboot.img.zst ;;
+    *.img) out=${src%.img}-firstboot.img.zst ;;
+    *) out=$src-firstboot.img.zst ;;
+  esac
+fi
+zstd -q -19 -T0 -f --rm "$raw" -o "$out"
+(cd "$(dirname -- "$out")" && sha256sum "$(basename -- "$out")" >"$(basename -- "$out").sha256")
+say "$out"
+ls -lh "$out" "$out.sha256"

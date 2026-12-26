@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Akita modem OEM/GEMS channels (exynos-modem)
+After=local-fs.target systemd-udevd.service
+Before=akita-modem.service
+PartOf=akita-modem.service
+ConditionPathExists=/usr/local/sbin/exynos-modem
+ConditionPathExists=/usr/share/samsung-sit/uecapconfig
+ConditionPathExists=/usr/lib/akita-vendor/akita-vendor-chroot
+ConditionPathExists=/etc/akita/modem-nv.sha256
+
+[Service]
+Type=simple
+# The cpif module creates the oem_ipc* nodes; loading the same module stack
+# here is idempotent when akita-modem.service runs after this unit.
+ExecStartPre=-/usr/bin/modprobe phy_zuma_pcie
+ExecStartPre=/usr/bin/modprobe pcie_gs201_cp allow_hw=1
+ExecStartPre=/usr/bin/modprobe shm_ipc
+ExecStartPre=/usr/bin/modprobe cpif
+ExecStart=/usr/local/sbin/exynos-modem --boot-dev none --rfs-dev none --oem-gems-dev /dev/oem_ipc1 --oem-radioext-dev /dev/oem_ipc0 --oem-gipc-dev /dev/oem_ipc3 --uecap-dir /usr/share/samsung-sit/uecapconfig --state-dir /var/lib/exynos-modem
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
