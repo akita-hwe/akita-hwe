@@ -41,6 +41,7 @@ for f in \
   usr/lib/modprobe.d/akita-max77759.conf \
   usr/lib/modules-load.d/akita-bluetooth.conf \
   usr/share/wireplumber/wireplumber.conf.d/55-akita-aoc.conf \
+  usr/share/wireplumber/wireplumber.conf.d/56-akita-headless.conf \
   etc/NetworkManager/conf.d/10-akita-usb.conf \
   etc/NetworkManager/conf.d/zz-akita-wifi-powersave.conf \
   usr/bin/akita-usb-rescue usr/bin/akita-bt-addr usr/bin/akita-display-start usr/bin/reboot-to \

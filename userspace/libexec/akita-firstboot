@@ -165,6 +165,20 @@ create_user() {
   fi
 }
 
+enable_linger() {
+  local u=${C[USERNAME]}
+  # Keep the owner's user manager running without a login: PipeWire and
+  # WirePlumber start at boot and Bluetooth audio works on a headless phone.
+  if in_target && have loginctl && loginctl enable-linger "$u" >/dev/null 2>&1; then
+    say "lingering enabled for $u"
+    return 0
+  fi
+  mkdir -p "$ROOT/var/lib/systemd/linger"
+  : >"$ROOT/var/lib/systemd/linger/$u"
+  chmod 0644 "$ROOT/var/lib/systemd/linger/$u"
+  say "lingering enabled for $u"
+}
+
 install_keys() {
   local u=${C[USERNAME]} home k
   [ ${#SSH_KEYS[@]} -gt 0 ] || return 0
@@ -252,6 +266,7 @@ main() {
   set_hostname
   set_timezone
   create_user
+  enable_linger
   install_keys
   configure_sshd
   join_wifi

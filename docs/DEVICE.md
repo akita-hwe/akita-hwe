@@ -68,8 +68,11 @@ See [STATE.md](STATE.md) for the current per-feature test status.
   `bluetooth.service`; audio runs in the normal per-user PipeWire/WirePlumber
   session (desktops start it themselves; on a headless login enable it once
   with `systemctl --user enable --now pipewire.socket pipewire-pulse.socket
-  wireplumber.service`). Pair and connect from an owner login (not root,
-  because PipeWire user units skip root):
+  wireplumber.service`). `akita-firstboot` enables lingering for the owner so
+  that session starts at boot, and the global WirePlumber drop-in
+  `56-akita-headless.conf` keeps the BlueZ monitor active without a logind
+  seat. Pair and connect from an owner login (not root, because PipeWire user
+  units skip root):
   ```sh
   bluetoothctl
   [bluetooth]# scan on

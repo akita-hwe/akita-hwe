@@ -299,8 +299,9 @@ tools/write-firstboot out/rootfs/akita-rootfs-alarm-*.img.zst firstboot.conf
 
 That writes `/etc/akita/firstboot.conf` and the key into a copy of the image
 named `...-firstboot.img.zst`. Flash that one. The `akita-firstboot` unit
-reads and deletes the file, creates the user, sets the host name and time
-zone, installs the SSH key, and joins an optional Wi-Fi network:
+reads and deletes the file, creates the user, enables lingering for it (so
+the user PipeWire/WirePlumber session starts at boot), sets the host name and
+time zone, installs the SSH key, and joins an optional Wi-Fi network:
 
 ```ini
 USERNAME=you

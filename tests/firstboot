@@ -43,6 +43,7 @@ grep -q 'PermitRootLogin prohibit-password' "$root/etc/ssh/sshd_config.d/10-akit
   fail "sshd drop-in not written"
 grep -q 'useradd -m .* owner' "$tmp/log" || fail "useradd not called"
 grep -q 'chpasswd -e' "$tmp/log" || fail "chpasswd not called"
+[ -f "$root/var/lib/systemd/linger/owner" ] || fail "lingering not enabled for the owner"
 [ -L "$root/etc/systemd/system/multi-user.target.wants/sshd.service" ] || fail "sshd not enabled"
 [ -e "$root/var/lib/akita/firstboot.done" ] || fail "no done marker"
 pass "answers applied and removed"
