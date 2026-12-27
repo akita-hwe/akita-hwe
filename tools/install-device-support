@@ -146,6 +146,7 @@ if [ -f "$root/usr/lib/systemd/system/geoclue.service" ]; then
   done
 fi
 install_file "$HERE/userspace/bin/akita-usb-rescue" "$root/usr/bin/akita-usb-rescue" 755
+install_file "$HERE/userspace/bin/akita-modem-radio-reset" "$root/usr/bin/akita-modem-radio-reset" 755
 install_file "$HERE/userspace/bin/akita-bt-addr" "$root/usr/bin/akita-bt-addr" 755
 install_file "$HERE/userspace/bin/akita-display-start" "$root/usr/bin/akita-display-start" 755
 install_file "$HERE/userspace/bin/akita-aoc-start" "$root/usr/bin/akita-aoc-start" 755

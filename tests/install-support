@@ -29,6 +29,8 @@ for f in \
   etc/geoclue/conf.d/90-akita-gnss.conf \
   etc/systemd/system/ModemManager.service.d/10-akita-modem.conf \
   etc/systemd/system/ModemManager.service.d/20-akita-modem-order.conf \
+  etc/systemd/system/ModemManager.service.d/30-akita-modem-radio-reset.conf \
+  usr/bin/akita-modem-radio-reset \
   usr/bin/akita-modem-cdt usr/bin/akita-modem-clat \
   usr/libexec/akita-modem-clat-probe.py \
   usr/lib/systemd/system/akita-usb-rescue.service \

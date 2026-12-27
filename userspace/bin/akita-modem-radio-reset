@@ -1,0 +1,46 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Power-cycle the SIT radio on the physical stack before ModemManager opens
+# the ports. A stock Android boot can leave the CP's circuit-switched attach in
+# a state the network no longer accepts; powering the radio off and on clears
+# it so CS/CSFB calls and classic SMS work. Run as ModemManager ExecStartPre.
+#
+# Exit 0 even if the tool is absent or the CP refuses: a stale attach is
+# better than keeping ModemManager from starting.
+set -u
+
+tool=${MM_SIT_TOOL:-/usr/bin/mm-sit-tool}
+dev=${SIT_DEVICE:-/dev/umts_ipc0}
+radio_settle=${RESET_WAIT:-3}
+
+log() { echo "akita-modem-radio-reset: $*"; }
+
+[ -x "$tool" ] || { log "missing $tool; skipping radio reset"; exit 0; }
+[ -c "$dev" ] || { log "no $dev; skipping radio reset"; exit 0; }
+
+run_radio() {
+  local op=$1 i out rc
+  for i in 1 2 3 4 5 6; do
+    out=$("$tool" --no-proxy -d "$dev" radio "$op" 2>&1)
+    rc=$?
+    if ((rc == 0)) && grep -q 'accepted' <<<"$out"; then
+      log "radio $op accepted"
+      return 0
+    fi
+    log "radio $op attempt $i failed (rc=$rc): $out"
+    sleep 1
+  done
+  return 1
+}
+
+if ! run_radio off; then
+  log "radio off failed; leaving the radio alone"
+  exit 0
+fi
+sleep 2
+if ! run_radio on; then
+  log "radio on failed; leaving the radio alone"
+  exit 0
+fi
+sleep "$radio_settle"
+exit 0

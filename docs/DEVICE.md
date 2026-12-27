@@ -62,6 +62,9 @@ See [STATE.md](STATE.md) for the current per-feature test status.
   driver loads.
 - The USB data switch is put back after a replug (`akita-usb-rescue`), so
   the link comes back without a reboot.
+- Modem radio reset: `akita-modem-radio-reset` (ModemManager `ExecStartPre`)
+  power-cycles the physical SIT radio before ModemManager opens the ports, so a
+  stale Android CS attach does not block CS/CSFB calls and classic SMS.
 - Bluetooth: the controller gets its real address from the bootloader
   (`akita-bt-addr`). The kit's root images install BlueZ and the
   PipeWire/WirePlumber audio stack, load `uhid`/`hidp`/`rfcomm` and enable

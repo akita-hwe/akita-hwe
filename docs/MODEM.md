@@ -390,7 +390,11 @@ display `279d2d082`, pushed to the fork `main` as `7614a2c5b6a3`:
   `/etc/systemd/system/ModemManager.service.d/10-akita-modem.conf`: clears
   `ConditionVirtualization`, reloads udev rules and re-triggers
   `cpif`/`net` (virtual class devices need the trigger before MM opens its
-  udev client). No rild stop or radio-reset hooks (not applicable here).
+  udev client). `30-akita-modem-radio-reset.conf` runs
+  `akita-modem-radio-reset` (`mm-sit-tool --no-proxy -d /dev/umts_ipc0 radio
+  off/on`) before the SIT ports open, clearing a stale Android CS attach for
+  CS/CSFB calls and classic SMS; the script is a no-op if `mm-sit-tool` is
+  absent.
 - **Known MM fork quirks seen here**:
   - plugin does not consume `0x4601` carrier-status or `0x4602` SIM-info
     indications; it sends `0x4600` proactively during setup and connect;
