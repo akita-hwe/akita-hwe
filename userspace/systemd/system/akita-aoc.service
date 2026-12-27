@@ -2,7 +2,9 @@
 [Unit]
 Description=Start the Pixel 8a AoC (audio DSP), sound card and speaker amps
 # The firmware load can hang; a failed start cannot be retried in the same
-# boot, so the script writes a marker and this unit stays out of the way.
+# boot, so the script writes a marker. The next boot retries once
+# automatically; repeated unfinished boots leave the AoC off until a manual
+# `akita-aoc-start --retry`.
 ConditionPathExists=/sys/bus/platform/devices/154b0000.aoc
 After=systemd-udevd.service
 

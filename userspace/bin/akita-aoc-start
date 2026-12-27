@@ -17,8 +17,11 @@
 #
 # The AoC can be started only once per boot: a second firmware load takes a
 # running AoC down, and there is no reset. A marker is written before the
-# firmware is touched; if this boot dies here, the next one leaves the AoC
-# off until `akita-aoc-start --retry`.
+# firmware is touched; if a boot dies during bring-up, the next boot retries
+# automatically once. If that also dies unfinished, the following boot
+# leaves the AoC off until `akita-aoc-start --retry` (run manually after
+# checking the logs). A marker still present in the same boot only permits
+# the manual `--retry`.
 #
 #   akita-aoc-start [--retry]
 set -uo pipefail
@@ -27,6 +30,8 @@ state=/var/lib/akita
 marker=$state/aoc-bringup-started
 loaded=/run/akita/aoc-loaded
 node=/sys/bus/platform/devices/154b0000.aoc
+boot_id=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)
+attempt_tries=1
 
 log() { echo "akita-aoc: $*"; }
 
@@ -37,11 +42,6 @@ for arg; do
   esac
 done
 
-if [[ -e $marker ]]; then
-  log "the last bring-up ($(cat "$marker" 2>/dev/null)) never finished; leaving the AoC off this boot."
-  log "after checking the previous boot's log, retry with: akita-aoc-start --retry"
-  exit 0
-fi
 if [[ ! -e $node ]]; then
   log "the AoC is not enabled in this DTB; nothing to do"
   exit 0
@@ -50,6 +50,24 @@ online=0
 if grep -q '^Services : [1-9]' "$node/services" 2>/dev/null; then
   log "already online: $(head -1 "$node/services")"
   online=1
+fi
+if ((!online)) && [[ -e $marker ]]; then
+  marker_time="" marker_boot="" marker_tries=1
+  read -r marker_time marker_boot marker_tries < "$marker" || true
+  [[ ${marker_boot:-} =~ ^[0-9a-f-]+$ ]] || marker_boot=""
+  [[ ${marker_tries:-} =~ ^[0-9]+$ ]] || marker_tries=1
+  if [[ -n $marker_boot && $marker_boot == "$boot_id" ]]; then
+    log "the last bring-up (${marker_time:-unknown}) did not finish in this boot; leaving the AoC off."
+    log "after checking the previous boot's log, retry with: akita-aoc-start --retry"
+    exit 0
+  elif (( marker_tries > 1 )); then
+    log "the last bring-up (${marker_time:-unknown}) did not finish after one automatic retry; leaving the AoC off this boot."
+    log "after checking the previous boot's log, retry with: akita-aoc-start --retry"
+    exit 0
+  else
+    attempt_tries=$((marker_tries + 1))
+    log "the last bring-up (${marker_time:-unknown}) did not finish; retrying once on this boot"
+  fi
 fi
 if ((!online)) && [[ -e $loaded ]]; then
   log "the AoC was already started this boot but is not online; reboot to start it again"
@@ -74,7 +92,7 @@ fi
 
 mkdir -p "$state" "${loaded%/*}"
 if ((!online)); then
-  date -Is > "$marker"
+  printf '%s %s %s\n' "$(date -Is)" "$boot_id" "$attempt_tries" > "$marker"
   sync -f "$marker" 2>/dev/null || sync
 fi
 
