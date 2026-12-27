@@ -6,10 +6,10 @@
 #                                [--no-firstboot] [--dry-run]
 #
 # It copies plain files only, from userspace/: udev rules, systemd units and
-# drop-ins, systemd-networkd's USB gadget link, modprobe blacklists,
-# NetworkManager and GeoClue drop-ins, the USB replug rescue, the Bluetooth
-# address helper, reboot-to, akita-nfc, akita-sensor-proxy/akita-usf/akita-gyro
-# and the first-boot unit. There is no package manager, no
+# drop-ins, systemd-networkd's USB gadget link, modprobe/modules-load configs,
+# WirePlumber audio/BT rules, NetworkManager and GeoClue drop-ins, the USB
+# replug rescue, the Bluetooth address helper, reboot-to, akita-nfc,
+# akita-sensor-proxy/akita-usf/akita-gyro and the first-boot unit. There is no package manager, no
 # pacman repository, no desktop and no bootloader write in it, so it works
 # the same on Arch Linux ARM, Fedora or a root you assembled yourself.
 #
@@ -116,6 +116,9 @@ done
 for f in "$HERE"/userspace/modprobe.d/*.conf; do
   install_file "$f" "$root/usr/lib/modprobe.d/${f##*/}" 644
 done
+for f in "$HERE"/userspace/modules-load.d/*.conf; do
+  install_file "$f" "$root/usr/lib/modules-load.d/${f##*/}" 644
+done
 for f in "$HERE"/userspace/dbus/*.conf; do
   install_file "$f" "$root/etc/dbus-1/system.d/${f##*/}" 644
 done
@@ -127,8 +130,9 @@ for f in "$HERE"/userspace/alsa/ucm2/conf.d/aoc-snd-card/*.conf; do
 done
 install_file "$HERE/userspace/alsa/ucm2/Google/akita/HiFi.conf" \
   "$root/usr/share/alsa/ucm2/Google/akita/HiFi.conf" 644
-install_file "$HERE/userspace/wireplumber/wireplumber.conf.d/55-akita-aoc.conf" \
-  "$root/usr/share/wireplumber/wireplumber.conf.d/55-akita-aoc.conf" 644
+for f in "$HERE"/userspace/wireplumber/wireplumber.conf.d/*.conf; do
+  install_file "$f" "$root/usr/share/wireplumber/wireplumber.conf.d/${f##*/}" 644
+done
 for f in "$HERE"/userspace/NetworkManager/conf.d/*.conf; do
   install_file "$f" "$root/etc/NetworkManager/conf.d/${f##*/}" 644
 done
@@ -201,6 +205,10 @@ if ((enable)) && [ -d "$root/usr/lib/systemd/system" ]; then
     echo "    enable akita-sensor-proxy.service"
     ((firstboot)) && echo "    enable akita-firstboot.service"
     [ -f "$root/usr/lib/systemd/system/neard.service" ] && echo "    enable neard.service"
+    [ -f "$root/usr/lib/systemd/system/bluetooth.service" ] && echo "    enable bluetooth.service"
+    [ -f "$root/usr/lib/systemd/user/pipewire.socket" ] && echo "    enable pipewire.socket (all users)"
+    [ -f "$root/usr/lib/systemd/user/pipewire-pulse.socket" ] && echo "    enable pipewire-pulse.socket (all users)"
+    [ -f "$root/usr/lib/systemd/user/wireplumber.service" ] && echo "    enable wireplumber.service with pipewire.service (all users)"
     [ -f "$root/usr/lib/akita-vendor/akita-vendor-chroot" ] && echo "    enable akita-modem.service akita-modem-online.service"
     if [ -f "$root/usr/lib/akita-vendor/akita-vendor-chroot" ] &&
        [ -x "$root/usr/local/sbin/exynos-modem" ] &&
@@ -222,6 +230,28 @@ if ((enable)) && [ -d "$root/usr/lib/systemd/system" ]; then
     fi
     if [ -f "$root/usr/lib/systemd/system/neard.service" ]; then
       ln -sfn /usr/lib/systemd/system/neard.service "$wants/neard.service"
+    fi
+    if [ -f "$root/usr/lib/systemd/system/bluetooth.service" ]; then
+      ln -sfn /usr/lib/systemd/system/bluetooth.service "$wants/bluetooth.service"
+    fi
+    # Start the per-user audio session globally for every login: the
+    # pipewire sockets pull in pipewire.service, which pulls in wireplumber
+    # (the BlueZ monitor and policy manager).
+    user_wants=$root/etc/systemd/user
+    if [ -f "$root/usr/lib/systemd/user/pipewire.socket" ]; then
+      install -d -m 755 "$user_wants/sockets.target.wants"
+      ln -sfn /usr/lib/systemd/user/pipewire.socket \
+        "$user_wants/sockets.target.wants/pipewire.socket"
+    fi
+    if [ -f "$root/usr/lib/systemd/user/pipewire-pulse.socket" ]; then
+      install -d -m 755 "$user_wants/sockets.target.wants"
+      ln -sfn /usr/lib/systemd/user/pipewire-pulse.socket \
+        "$user_wants/sockets.target.wants/pipewire-pulse.socket"
+    fi
+    if [ -f "$root/usr/lib/systemd/user/wireplumber.service" ]; then
+      install -d -m 755 "$user_wants/pipewire.service.wants"
+      ln -sfn /usr/lib/systemd/user/wireplumber.service \
+        "$user_wants/pipewire.service.wants/wireplumber.service"
     fi
     if [ -f "$root/usr/lib/akita-vendor/akita-vendor-chroot" ]; then
       ln -sfn /usr/lib/systemd/system/akita-modem.service "$wants/akita-modem.service"
@@ -258,7 +288,7 @@ fi
 
 if ((!dry)); then
   say "Installed. Nothing starts until the next boot."
-  note "The USB rescue needs i2c-tools; the Bluetooth helper needs bluez (btmgmt)."
+  note "The USB rescue needs i2c-tools; Bluetooth needs bluez/bluez-utils (btmgmt, bluetoothctl) and PipeWire/WirePlumber audio (pipewire, pipewire-audio, pipewire-pulse, wireplumber; pipewire-pulseaudio on Fedora)."
   note "The first-boot unit runs only when /etc/akita/firstboot.conf exists."
 else
   say "Dry run: nothing was changed."

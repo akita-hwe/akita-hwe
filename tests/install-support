@@ -9,9 +9,13 @@ pass() { printf 'ok - %s\n' "$1"; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 root=$tmp/root
-mkdir -p "$root/etc" "$root/usr/lib/systemd/system"
+mkdir -p "$root/etc" "$root/usr/lib/systemd/system" "$root/usr/lib/systemd/user"
 printf 'NAME="Test Linux"\nID=test\n' >"$root/etc/os-release"
 : >"$root/usr/lib/systemd/system/sshd.service"
+: >"$root/usr/lib/systemd/system/bluetooth.service"
+: >"$root/usr/lib/systemd/user/pipewire.socket"
+: >"$root/usr/lib/systemd/user/pipewire-pulse.socket"
+: >"$root/usr/lib/systemd/user/wireplumber.service"
 
 tools/install-device-support --root "$root" --cc cc >/dev/null || fail "install failed"
 for f in \
@@ -38,6 +42,9 @@ for f in \
   usr/lib/systemd/network/20-usb-gadget.network \
   usr/lib/modprobe.d/akita-clk-acpm.conf \
   usr/lib/modprobe.d/akita-max77759.conf \
+  usr/lib/modules-load.d/akita-bluetooth.conf \
+  usr/share/wireplumber/wireplumber.conf.d/55-akita-aoc.conf \
+  usr/share/wireplumber/wireplumber.conf.d/56-akita-bluetooth.conf \
   etc/NetworkManager/conf.d/10-akita-usb.conf \
   etc/NetworkManager/conf.d/zz-akita-wifi-powersave.conf \
   usr/bin/akita-usb-rescue usr/bin/akita-bt-addr usr/bin/akita-display-start usr/bin/reboot-to \
@@ -52,7 +59,15 @@ pass "all support files installed"
   fail "the USB rescue is not enabled"
 [ -L "$root/etc/systemd/system/multi-user.target.wants/akita-firstboot.service" ] ||
   fail "the firstboot unit is not enabled"
-pass "boot units enabled"
+[ -L "$root/etc/systemd/system/multi-user.target.wants/bluetooth.service" ] ||
+  fail "bluetooth.service is not enabled"
+for link in \
+  etc/systemd/user/sockets.target.wants/pipewire.socket \
+  etc/systemd/user/sockets.target.wants/pipewire-pulse.socket \
+  etc/systemd/user/pipewire.service.wants/wireplumber.service; do
+  [ -L "$root/$link" ] || fail "$link is not enabled"
+done
+pass "boot, Bluetooth and audio user units enabled"
 
 [ -x "$root/usr/bin/reboot-to" ] || fail "reboot-to is not executable"
 "$root/usr/bin/reboot-to" --help >/dev/null || fail "reboot-to does not run"
@@ -74,7 +89,11 @@ tools/install-device-support --root "$other" --cc cc --no-firstboot >/dev/null
 [ ! -e "$other/usr/libexec/akita-firstboot" ] || fail "--no-firstboot copied the script"
 [ ! -e "$other/etc/systemd/system/multi-user.target.wants/akita-firstboot.service" ] || fail "--no-firstboot enabled the unit"
 [ ! -e "$other/etc/systemd/system/multi-user.target.wants/akita-modem-oem.service" ] || fail "modem OEM unit enabled without provisioning"
-pass "--no-firstboot leaves firstboot out"
+# No fake Bluetooth/audio units exist in this root, so no dangling links.
+[ ! -e "$other/etc/systemd/system/multi-user.target.wants/bluetooth.service" ] ||
+  fail "bluetooth.service enabled without the unit"
+[ ! -e "$other/etc/systemd/user" ] || fail "audio user links created without units"
+pass "--no-firstboot leaves firstboot out and skips absent units"
 
 # The modem stack is enabled only when its private provisioning is present;
 # the OEM/GEMS unit additionally needs exynos-modem and the owner's UECAP files.

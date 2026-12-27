@@ -4,8 +4,9 @@
 #
 # FEDORA_RELEASE (or --fedora-release) picks the release. The package list is
 # deliberately small: systemd, the networking and SSH a phone needs, the
-# i2c/Bluetooth tools the device support uses, e2fsprogs for the image, and
-# the sensor/NFC runtime pieces (python3-gobject, f2fs-tools, neard +
+# i2c/Bluetooth tools the device support uses, the PipeWire/WirePlumber audio
+# stack for Bluetooth (and built-in) audio, e2fsprogs for the image, and the
+# sensor/NFC runtime pieces (python3-gobject, f2fs-tools, neard +
 # neard-tools for nfctool). Fedora packages neard 0.19, so unlike Arch it
 # does not need a source build; its package does not ship /etc/neard/main.conf,
 # so the default-powered/constant-poll config is written when missing.
@@ -25,6 +26,7 @@ distro_prepare() {
         install \
           systemd systemd-networkd bash coreutils util-linux shadow-utils \
           e2fsprogs kmod openssh-server NetworkManager i2c-tools bluez \
+          pipewire pipewire-pulseaudio wireplumber \
           python3-gobject f2fs-tools neard neard-tools \
           procps-ng iproute iputils sudo dnf tar zstd findutils grep sed
       if [ ! -f /target/etc/neard/main.conf ]; then

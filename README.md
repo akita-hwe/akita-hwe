@@ -155,8 +155,8 @@ host-specific or drive-specific paths are assumed.
 
 | Base | How | Notes |
 | --- | --- | --- |
-| Arch Linux ARM | `--distro alarm` | Verified base tarball plus official `python-gobject`/`f2fs-tools` and the `akita-hwe/neard` fork + `nfctool` built automatically; systemd, OpenSSH, base tools. |
-| Fedora aarch64 | `--distro fedora --fedora-release 41` | Minimal `dnf --installroot` system with systemd, NetworkManager, sshd, `i2c-tools`, `bluez`, `python3-gobject`, `f2fs-tools`, `neard` + `neard-tools`. `--owner-image` provisions private firmware + sensor registry the same as Arch. No desktop. |
+| Arch Linux ARM | `--distro alarm` | Verified base tarball plus official `python-gobject`/`f2fs-tools`, BlueZ + PipeWire/WirePlumber audio, and the `akita-hwe/neard` fork + `nfctool` built automatically; systemd, OpenSSH, base tools. |
+| Fedora aarch64 | `--distro fedora --fedora-release 41` | Minimal `dnf --installroot` system with systemd, NetworkManager, sshd, `i2c-tools`, `bluez`, PipeWire/WirePlumber audio, `python3-gobject`, `f2fs-tools`, `neard` + `neard-tools`. `--owner-image` provisions private firmware + sensor registry the same as Arch. No desktop. |
 | Your own rootfs | `--rootfs PATH` | A directory or `.tar[.gz|.xz|.zst]`. The tree must bring its own init and userspace; the kit adds the phone support and the kernel modules. |
 
 The device units need systemd (udev, logind, networkd/NetworkManager). A

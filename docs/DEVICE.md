@@ -62,7 +62,22 @@ See [STATE.md](STATE.md) for the current per-feature test status.
   driver loads.
 - The USB data switch is put back after a replug (`akita-usb-rescue`), so
   the link comes back without a reboot.
-- Bluetooth gets its real address from the bootloader (`akita-bt-addr`).
+- Bluetooth: the controller gets its real address from the bootloader
+  (`akita-bt-addr`). The kit's root images install BlueZ and the
+  PipeWire/WirePlumber audio stack, load `uhid`/`hidp`/`rfcomm`, enable
+  `bluetooth.service` and the per-user PipeWire/WirePlumber session, and add
+  WirePlumber rules for A2DP (source and sink) and HFP/HSP audio. Pair and
+  connect from an owner login (not root, because PipeWire user units skip
+  root):
+  ```sh
+  bluetoothctl
+  [bluetooth]# scan on
+  [bluetooth]# pair XX:XX:XX:XX:XX:XX
+  [bluetooth]# trust XX:XX:XX:XX:XX:XX
+  [bluetooth]# connect XX:XX:XX:XX:XX:XX
+  ```
+  then check `wpctl status`/`pactl list cards` and play audio. Bluetooth
+  pairing/audio has not yet been verified on the phone.
 - Suspend is forced to `s2idle`; `deep` is advertised by the firmware but
   has no SoC sleep sequence on zuma.
 - Haptics via `feedbackd` when the CS40L26 driver and its firmware are

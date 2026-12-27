@@ -158,8 +158,11 @@ its MD5 file and detached signature by the project's build key, extracts the
 base system, and then in an aarch64 container automatically:
 
 - updates the base system and installs the runtime packages the kit's
-  services use: `python-gobject` (for the sensor proxy's `gi`) and
-  `f2fs-tools` (`dump.f2fs` for reading calibration from `persist`)
+  services use: `python-gobject` (for the sensor proxy's `gi`),
+  `f2fs-tools` (`dump.f2fs` for reading calibration from `persist`), BlueZ
+  (`bluez`, `bluez-utils`) and the PipeWire/WirePlumber audio stack
+  (`pipewire`, `pipewire-audio`, `pipewire-pulse`, `wireplumber`, with
+  `libfreeaptx`/`libldac` for optional A2DP codecs)
 - builds and installs `neard` 0.20 with `nfctool` from the
   `akita-hwe/neard` fork (v0.20 plus the empty-NDEF Type 4 fix; Arch Linux
   ARM does not package `neard`; the build is cached in
@@ -176,7 +179,7 @@ machine needs aarch64 emulation (`qemu-user-static-binfmt` on Debian/Ubuntu;
 
 ```sh
 pacman -Syu
-pacman -S networkmanager bluez i2c-tools sudo   # Wi-Fi, Bluetooth, USB rescue
+pacman -S networkmanager i2c-tools sudo   # Wi-Fi, USB rescue (BlueZ/audio are in the image)
 ```
 
 and a desktop of your choice. A base image has no Wi-Fi manager, so the

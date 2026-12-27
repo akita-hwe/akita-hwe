@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Arch Linux ARM: the verified base tarball plus the userspace packages the
-# kit's services need at runtime (python-gobject, f2fs-tools) and neard with
-# nfctool, which Arch Linux ARM does not package. Sourced by
+# kit's services need at runtime (python-gobject, f2fs-tools, BlueZ and the
+# PipeWire/WirePlumber audio stack) and neard with nfctool, which Arch Linux
+# ARM does not package. Sourced by
 # tools/build-rootfs. neard is built from the akita-hwe/neard fork (v0.20
 # plus the empty-NDEF Type 4 fix). The runtime packages and neard are
 # installed in an arm64 container because they are aarch64 binaries; private

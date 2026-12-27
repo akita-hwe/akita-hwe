@@ -6,6 +6,9 @@
 # boot:
 #
 #   * python-gobject and f2fs-tools (from the Arch Linux ARM repositories)
+#   * BlueZ (daemon + bluetoothctl/btmgmt) and the PipeWire/WirePlumber audio
+#     stack with the Bluetooth SPA plugin and optional aptX/LDAC helpers, so
+#     Bluetooth pairing and audio work on first boot
 #   * neard 0.20 + nfctool, built from the akita-hwe/neard fork (v0.20 plus
 #     the empty-NDEF Type 4 fix; Arch Linux and Arch Linux ARM do not package
 #     neard). The build is cached in /cache so later images reuse it.
@@ -71,14 +74,18 @@ if [ ! -f "$R/etc/pacman.d/gnupg/trustdb.gpg" ]; then
   fi
 fi
 
-say "Updating Arch Linux ARM and installing python-gobject + f2fs-tools"
+say "Updating Arch Linux ARM and installing runtime packages"
 # The distribution kernel is not used by the phone (slot B boots the kit's
 # kernel); skip its upgrade so mkinitcpio does not need /proc in the chroot.
 chroot_run pacman -Syu --noconfirm --disable-sandbox --ignore linux-aarch64 >/tmp/pacman-syu.log 2>&1 || {
   tail -60 /tmp/pacman-syu.log >&2
   die "pacman -Syu failed"
 }
-chroot_run pacman -S --noconfirm --disable-sandbox --needed python-gobject f2fs-tools >/tmp/pacman-pkgs.log 2>&1 || {
+chroot_run pacman -S --noconfirm --disable-sandbox --needed \
+  python-gobject f2fs-tools \
+  bluez bluez-utils \
+  pipewire pipewire-audio pipewire-pulse wireplumber \
+  libfreeaptx libldac >/tmp/pacman-pkgs.log 2>&1 || {
   tail -60 /tmp/pacman-pkgs.log >&2
   die "installing runtime packages failed"
 }
@@ -155,4 +162,4 @@ fi
 rm -rf "$R/var/cache/pacman/pkg"/* /tmp/neard-*.log /tmp/pacman-*.log
 rm -rf "$R/tmp/akita-neard"
 
-say "Arch runtime support ready: python-gobject, f2fs-tools, neard, nfctool"
+say "Arch runtime support ready: python-gobject, f2fs-tools, BlueZ, PipeWire/WirePlumber, neard, nfctool"

@@ -345,14 +345,18 @@ ip -br addr show usb0
 Optional phone support packages:
 
 ```sh
-pacman -S i2c-tools bluez
+pacman -S i2c-tools bluez bluez-utils pipewire pipewire-audio pipewire-pulse wireplumber
 systemctl enable --now bluetooth
 timedatectl set-ntp true
 ```
 
 - `i2c-tools` lets `akita-usb-rescue` restore the USB data switch after a
   replug.
-- `bluez` lets `akita-bt-addr` set the Bluetooth controller's real address.
+- `bluez`/`bluez-utils` provide the Bluetooth daemon, `btmgmt` (used by
+  `akita-bt-addr`) and `bluetoothctl`; PipeWire/WirePlumber provide Bluetooth
+  audio. New kit images install all of these automatically and enable the
+  per-user PipeWire session; `tools/install-device-support --root /` enables
+  them on an existing root.
 
 Wi-Fi is not in the base image and the kit does not ship the BCM4383
 firmware; use the USB link for now.
