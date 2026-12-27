@@ -64,11 +64,12 @@ See [STATE.md](STATE.md) for the current per-feature test status.
   the link comes back without a reboot.
 - Bluetooth: the controller gets its real address from the bootloader
   (`akita-bt-addr`). The kit's root images install BlueZ and the
-  PipeWire/WirePlumber audio stack, load `uhid`/`hidp`/`rfcomm`, enable
-  `bluetooth.service` and the per-user PipeWire/WirePlumber session, and add
-  WirePlumber rules for A2DP (source and sink) and HFP/HSP audio. Pair and
-  connect from an owner login (not root, because PipeWire user units skip
-  root):
+  PipeWire/WirePlumber audio stack, load `uhid`/`hidp`/`rfcomm` and enable
+  `bluetooth.service`; audio runs in the normal per-user PipeWire/WirePlumber
+  session (desktops start it themselves; on a headless login enable it once
+  with `systemctl --user enable --now pipewire.socket pipewire-pulse.socket
+  wireplumber.service`). Pair and connect from an owner login (not root,
+  because PipeWire user units skip root):
   ```sh
   bluetoothctl
   [bluetooth]# scan on

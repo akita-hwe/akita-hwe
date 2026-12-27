@@ -162,7 +162,9 @@ base system, and then in an aarch64 container automatically:
   `f2fs-tools` (`dump.f2fs` for reading calibration from `persist`), BlueZ
   (`bluez`, `bluez-utils`) and the PipeWire/WirePlumber audio stack
   (`pipewire`, `pipewire-audio`, `pipewire-pulse`, `wireplumber`, with
-  `libfreeaptx`/`libldac` for optional A2DP codecs)
+  `libfreeaptx`/`libldac` for optional A2DP codecs); the audio server stays
+  per-user and is started by your desktop (or with `systemctl --user` on a
+  headless session), not by a kit unit
 - builds and installs `neard` 0.20 with `nfctool` from the
   `akita-hwe/neard` fork (v0.20 plus the empty-NDEF Type 4 fix; Arch Linux
   ARM does not package `neard`; the build is cached in

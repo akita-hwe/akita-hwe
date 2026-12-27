@@ -354,9 +354,9 @@ timedatectl set-ntp true
   replug.
 - `bluez`/`bluez-utils` provide the Bluetooth daemon, `btmgmt` (used by
   `akita-bt-addr`) and `bluetoothctl`; PipeWire/WirePlumber provide Bluetooth
-  audio. New kit images install all of these automatically and enable the
-  per-user PipeWire session; `tools/install-device-support --root /` enables
-  them on an existing root.
+  audio in the user session. New kit images install all of these
+  automatically; enable the per-user PipeWire/WirePlumber units if your
+  desktop does not.
 
 Wi-Fi is not in the base image and the kit does not ship the BCM4383
 firmware; use the USB link for now.
