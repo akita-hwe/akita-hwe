@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
-
+# !! AI SLOP WARNING !!
 # Akita HWE
 
 Akita HWE is distro-neutral Linux support for the Google Pixel 8a (`akita`,
