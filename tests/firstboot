@@ -13,7 +13,7 @@ mkdir -p "$root/etc/akita" "$root/etc/sudoers.d" "$root/usr/share/zoneinfo" \
   "$root/usr/lib/systemd/system" "$root/fakebin" "$root/home"
 : >"$root/usr/share/zoneinfo/UTC"
 printf 'root:x:0:0:root:/root:/bin/sh\n' >"$root/etc/passwd"
-printf 'root:x:0:\nwheel:x:10:\n' >"$root/etc/group"
+printf 'root:x:0:\nwheel:x:10:\naudio:x:995:\nvideo:x:983:\n' >"$root/etc/group"
 : >"$root/usr/lib/systemd/system/sshd.service"
 : >"$root/usr/lib/systemd/system/systemd-networkd.service"
 cat >"$root/fakebin/chroot" <<'EOF'
@@ -42,6 +42,7 @@ grep -q owner "$root/root/.ssh/authorized_keys" || fail "root key not installed"
 grep -q 'PermitRootLogin prohibit-password' "$root/etc/ssh/sshd_config.d/10-akita.conf" ||
   fail "sshd drop-in not written"
 grep -q 'useradd -m .* owner' "$tmp/log" || fail "useradd not called"
+grep -q 'useradd .*-G .*audio' "$tmp/log" || fail "user not added to audio group"
 grep -q 'chpasswd -e' "$tmp/log" || fail "chpasswd not called"
 [ -f "$root/var/lib/systemd/linger/owner" ] || fail "lingering not enabled for the owner"
 [ -L "$root/etc/systemd/system/multi-user.target.wants/sshd.service" ] || fail "sshd not enabled"

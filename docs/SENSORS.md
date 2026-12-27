@@ -136,13 +136,17 @@ are now returned as D-Bus errors (they no longer hang the method call).
   it loaded the 7 registry scripts + 5 f2fs `persist` calibration files by
   itself and exposed the sensors. `neard.service` and `akita-aoc.service`
   were also active on that boot.
-- **Not yet verified: suspend/resume with a claim**, proximity near with a
-  hand, ambient-light response to strong light, and any desktop auto-rotate.
+- **Suspend/resume verified** (2026-12-27, s2idle on the NFS root with RTC
+  wake): all services stayed active, internal AoC speaker/mic and PipeWire
+  nodes came back, and an active gyroscope claim resumed automatically after
+  the sleep (the sequence gap covers the suspended interval). Still
+  unverified: proximity near with a hand, ambient-light response to strong
+  light, and any desktop auto-rotate.
 
 ## Remaining work
 
-1. Test suspend/resume with no claims and with claims, and physical changes:
-   tilt/rotate, cover proximity, light changes.
+1. Test physical changes across suspend/resume (tilt/rotate, cover proximity,
+   light changes); verify suspend without a claim too.
 2. When a desktop is installed (Hyprland/Plasma Mobile), use the standard
    `net.hadess.SensorProxy` API for auto-rotate/ambient brightness; no DE is
    currently installed on this root.

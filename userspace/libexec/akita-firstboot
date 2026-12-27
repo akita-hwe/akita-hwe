@@ -128,11 +128,12 @@ set_timezone() {
 }
 
 create_user() {
-  local u=${C[USERNAME]} groups=() shell=/bin/sh
+  local u=${C[USERNAME]} groups=() shell=/bin/sh g
   [ -x "$ROOT/bin/bash" ] && shell=/bin/bash
   [ -x "$ROOT/usr/bin/bash" ] && shell=/usr/bin/bash
-  group_exists wheel && groups+=(wheel)
-  group_exists sudo && groups+=(sudo)
+  for g in wheel sudo audio input video render; do
+    group_exists "$g" && groups+=("$g")
+  done
   if existing_account "$u"; then
     say "user $u already exists; setting its password"
     printf '%s:%s\n' "$u" "${C[PASSWORD_HASH]}" | run_root chpasswd -e

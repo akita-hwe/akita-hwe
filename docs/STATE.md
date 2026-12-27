@@ -88,7 +88,7 @@ per-feature test record for the phone.
 | Barometer | **working (listed)** | ICP20100 (`/dev/icp20100/0/baro` + temp, USF types 4/5) in the 40-sensor list; not exposed by the proxy |
 | Magnetometer | **working via akita-sensor-proxy** | MMC56X3X (`/dev/mmc56x3x/0/mag`, USF type 6); D-Bus compass heading verified `341.8°` (fused orientation type 24 returns UsfErr FAILED) |
 | Buttons (power/volume, gpio-keys) | **present; volume untested** | `/dev/input/event0: gpio-keys`; logind power-key drop-in installed |
-| Suspend (s2idle) | **working** | `/sys/power/mem_sleep` = `[s2idle] deep`; owner-tested suspend + wake |
+| Suspend (s2idle) | **working** | `/sys/power/mem_sleep` = `[s2idle] deep`; owner-tested suspend + wake. 2026-12-27 on the NFS root with RTC wake: suspend entry/exit, USB/NFS recovery, AoC speaker/mic after resume, Wi-Fi, Bluetooth service and an active gyro claim all resumed cleanly (gyro drops samples while suspended, as expected) |
 | GPU Mali-G715 (panthor) | **working** | `kmscube` on OpenGL ES 3.1 Mesa 26.3.2 / Mali-G715 MC7 (Panfrost), 120 fps |
 | Water resistance IP67 | **hardware only / untestable** | no software test |
 | Charger control / fingerprint / AoC sensors | **charger + AoC sensors working; fingerprint not enabled** | MAX77759 charging, PD sink and thermal guards validated (see charging row); fingerprint kernel/panel/Trusty verified but secure-storage step declined by owner (`docs/FINGERPRINT.md`); AoC sensors via persistent `akita-sensor-proxy.service` (iio-sensor-proxy D-Bus API), registry/calibration private, see `docs/SENSORS.md` |
@@ -203,8 +203,11 @@ per-feature test record for the phone.
    5G/NR and optional follow-ups (see `docs/MODEM.md`). GNSS is working (see
    `docs/GNSS.md`).
 7. **Misc**: Bluetooth pairing/audio (kernel LE/RFCOMM + BlueZ/PipeWire
-   packages are now in the kit; still needs a kernel/root rebuild and
-   hardware test), Wi-Fi 6E/MIMO throughput, Plasma Mobile's optional
+   packages are now in the kit; A2DP phone-to-PC was verified 2026-12-27,
+   kernel rebuild for RFCOMM/HFP and the JBL battery-limited test remain;
+   the NFS-root `efs` changed while booted in Android, so `akita-modem.service`
+   refuses to start until a fresh owner NV backup is taken), Wi-Fi 6E/MIMO
+   throughput, Plasma Mobile's optional
    `nfc-integration` (neardevil/applet) once a DE is installed, and call audio
    need their own follow-up.
 8. **NFS-root boot time**: a cold NFS boot now reaches `sshd` in about 1–2
